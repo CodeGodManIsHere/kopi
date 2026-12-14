@@ -93,6 +93,7 @@ struct ChatThreadView: View {
             ZStack {
                 if case .ready(let timeline) = phase {
                     let visible = onStage(timeline)
+                    let newestStart = visible.last?.line.start ?? time
                     // The song introduces itself before the first line; later silences stay empty.
                     if visible.isEmpty, time < timeline.bubbles.first?.line.start ?? 0 {
                         // It fades out as the first line arrives.
@@ -102,7 +103,8 @@ struct ChatThreadView: View {
                     }
                     ForEach(visible) { bubble in
                         scatteredBubble(bubble, timeline: timeline,
-                                        age: (visible.last?.id ?? bubble.id) - bubble.id, in: space.size)
+                                        age: (visible.last?.id ?? bubble.id) - bubble.id,
+                                        newestStart: newestStart, in: space.size)
                             .opacity(timeline.clearing(at: time + Pop.lead))
                     }
                     if let next = timeline.typing(at: time) {
@@ -117,11 +119,11 @@ struct ChatThreadView: View {
                 }
             }
             .frame(width: space.size.width, height: space.size.height)
-            .animation(still ? nil : .spring(response: 0.7 - 0.25 * punch, dampingFraction: 1 - 0.3 * punch), value: newestID)
         }
     }
 
-    private func scatteredBubble(_ bubble: Bubble, timeline: ChatTimeline, age: Int, in size: CGSize) -> some View {
+    private func scatteredBubble(_ bubble: Bubble, timeline: ChatTimeline, age: Int,
+                                 newestStart: Double, in size: CGSize) -> some View {
         let spot = spot(for: bubble, in: timeline)
         let sent = !bubble.isReply
         let motion = wordEffects ? timeline.motion(for: bubble, at: time) : .none
@@ -129,18 +131,23 @@ struct ChatThreadView: View {
         let tilt = (WordTrack.noise(bubble.id * 7 + 3) - 0.5) * (4 + 8 * punch)
         let phaseShift = WordTrack.noise(bubble.id) * 6.28
         let drift = cameraMotion ? sin(time * (0.5 + 0.7 * punch) + phaseShift) * unit * (0.15 + 0.25 * punch) : 0
-        // Calm songs keep the newest line a little smaller.
-        let size_ = age == 0 ? 1.45 + 0.3 * punch + (cameraMotion ? 0.07 * pulse * punch : 0)
-            : max(0.85, 1.28 - 0.16 * Double(age))
-        let side = bubble.line.start + Pop.lead
-        let arrived = still ? 1 : Bounce.arrival(time - side + 0.02, punch: punch)
+        // Smoothly shrink the previous newest bubble as the new line enters (no spring collision).
+        let big = 1.45 + 0.3 * punch + (cameraMotion ? 0.07 * pulse * punch : 0)
+        let target = max(0.85, 1.28 - 0.16 * Double(age))
+        let shrinkProgress = still ? 1 : Bounce.arrival(time - (newestStart - Pop.lead), punch: 0)
+        let size_: Double = age == 0 ? big
+            : age == 1 ? big + (target - big) * shrinkProgress
+            : target
+        // Bubbles enter `onStage` at `time + Pop.lead`, so age starts at 0 at `line.start - Pop.lead`.
+        let appearedAt = bubble.line.start - Pop.lead
+        let arrived = still ? 1 : Bounce.arrival(time - appearedAt, punch: punch)
 
         // Built in steps: one long chain is too slow for the compiler to check.
         let width: CGFloat = min(unit * 13, size.width * 0.28)
         let away = 1 - arrived
         let grow: Double = size_ * (1 - (0.2 + 0.55 * punch) * away)
         let turn: Double = tilt + away * (sent ? 22 : -22) * punch
-        let fadeIn: Double = min(1, max(0, (time - side + 0.05) / (0.35 - 0.25 * punch)))
+        let fadeIn: Double = min(1, max(0, (time - appearedAt + 0.02) / (0.32 - 0.2 * punch)))
         let alpha: Double = fadeIn * max(0.25, 1 - 0.24 * Double(age))
         // Flies in from its side of the screen.
         let slideX: CGFloat = away * (spot.x < 0.5 ? -1 : 1) * size.width * 0.12 * punch
@@ -157,7 +164,7 @@ struct ChatThreadView: View {
             .offset(x: slideX, y: slideY)
             .position(x: spot.x * size.width, y: spot.y * size.height)
             .zIndex(Double(-age))
-            .transition(still ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
+            .transition(still ? .opacity : .asymmetric(insertion: .identity, removal: .opacity))
     }
 
     @ViewBuilder
