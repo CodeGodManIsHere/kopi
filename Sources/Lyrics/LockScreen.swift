@@ -167,6 +167,8 @@ final class LockScreen {
 
     private static func makePanel(model: AppModel, frame: NSRect) -> NSPanel {
         let panel = NSPanel.seeThrough(NSHostingView(rootView: LockStage(model: model)), frame: frame)
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)))
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.ignoresMouseEvents = true
         panel.canBecomeVisibleWithoutLogin = true
         panel.animationBehavior = .none
@@ -200,26 +202,49 @@ struct LockStage: View {
                 // Solid underneath everything, so the wallpaper never shows in patches.
                 Color.black
                 if !paintsAll { background(resting: !visible) }
-                // Lyrics stay in the middle, below the clock; a style that is a whole picture fills
-                // the screen.
+                // Lyrics stay in the middle band between the clock and the real password/Touch ID cutout;
+                // full-canvas styles (Lotus river, Map walk) fill the screen behind the cutout.
                 LiveStage(model: model, overlay: true, onLockScreen: true, resting: !visible)
                     .environment(\.underLockClock, true)
-                    .frame(width: space.size.width, height: space.size.height * (paintsAll ? 1 : 0.62))
-                    // Older lines fade out at the top of their band rather than being cut off.
+                    .frame(width: space.size.width, height: space.size.height * (paintsAll ? 1 : 0.56))
                     .mask(LinearGradient(stops: [.init(color: paintsAll ? .black : .clear, location: 0),
-                                                 .init(color: .black, location: 0.14)],
+                                                 .init(color: .black, location: 0.14),
+                                                 .init(color: .black, location: paintsAll ? 1 : 0.84),
+                                                 .init(color: paintsAll ? .black : .clear, location: 1)],
                                          startPoint: .top, endPoint: .bottom))
-                    .position(x: space.size.width / 2, y: space.size.height * (paintsAll ? 0.5 : 0.56))
+                    .position(x: space.size.width / 2, y: space.size.height * (paintsAll ? 0.5 : 0.50))
                 // Shade at both ends keeps the clock readable over any picture.
                 LinearGradient(stops: [.init(color: .black.opacity(0.7), location: 0),
                                        .init(color: .clear, location: 0.3),
-                                       .init(color: .clear, location: 0.84),
-                                       .init(color: .black.opacity(0.55), location: 1)],
+                                       .init(color: .clear, location: 0.78),
+                                       .init(color: .black.opacity(0.45), location: 1)],
                                startPoint: .top, endPoint: .bottom)
                 LockClock(size: space.size.height * 0.13)
                     .position(x: space.size.width / 2, y: space.size.height * 0.135)
             }
             .frame(width: space.size.width, height: space.size.height)
+            // Punch a clean, feathered transparent opening over macOS's real avatar, Enter Password
+            // bar, ? button, and "Touch ID or Enter Password" caption so they stay visible & clickable.
+            .mask {
+                let cutoutW = min(max(290, space.size.width * 0.21), 360)
+                let cutoutH = max(148, space.size.height * 0.165)
+                let cutoutY = space.size.height * 0.882
+                ZStack {
+                    Rectangle().fill(.white)
+                    RoundedRectangle(cornerRadius: 36, style: .continuous)
+                        .fill(.black)
+                        .frame(width: cutoutW, height: cutoutH)
+                        .blur(radius: 16)
+                        .position(x: space.size.width / 2, y: cutoutY)
+                        .blendMode(.destinationOut)
+                    RoundedRectangle(cornerRadius: 30, style: .continuous)
+                        .fill(.black)
+                        .frame(width: cutoutW - 18, height: cutoutH - 18)
+                        .position(x: space.size.width / 2, y: cutoutY)
+                        .blendMode(.destinationOut)
+                }
+                .compositingGroup()
+            }
         }
         // Hide immediately when music pauses; smooth transition when stepping aside for keyboard typing.
         .opacity(visible ? 1 : 0)
