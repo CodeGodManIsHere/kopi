@@ -41,17 +41,23 @@ extension NSPanel {
 }
 
 /// Detects per-display native fullscreen Spaces (SkyLight `type == 4`) and borderless fullscreen windows,
-/// so wallpaper/lyrics pause cleanly during fullscreen and appear instantly when returning to the desktop.
+/// and keeps desktop wallpaper/lyrics panels pinned strictly to regular Desktop Spaces (`type == 0`) so
+/// they never bleed behind translucent fullscreen apps while appearing instantly mid-swipe back to desktop.
 @MainActor
 private final class FullscreenMonitor {
     private typealias MainConn = @convention(c) () -> Int32
     private typealias CopySpaces = @convention(c) (Int32) -> CFArray?
+    private typealias AddToSpaces = @convention(c) (Int32, CFArray, CFArray) -> Void
+    private typealias RemoveFromSpaces = @convention(c) (Int32, CFArray, CFArray) -> Void
 
     private let model: AppModel
     private let connection: Int32
     private let copySpaces: CopySpaces?
+    private let addToSpaces: AddToSpaces?
+    private let removeFromSpaces: RemoveFromSpaces?
     private var observers: [NSObjectProtocol] = []
     private var timer: Timer?
+    private var windowsProvider: () -> [NSPanel] = { [] }
     private let ignoredOwners: Set<String> = [
         "Finder", "Dock", "Window Server", "Control Center", "Notification Center", "Spotlight", "kopi bar", "kopi"
     ]
@@ -63,13 +69,18 @@ private final class FullscreenMonitor {
            let copy = dlsym(lib, "CGSCopyManagedDisplaySpaces") {
             connection = unsafeBitCast(mainConn, to: MainConn.self)()
             copySpaces = unsafeBitCast(copy, to: CopySpaces.self)
+            addToSpaces = dlsym(lib, "CGSAddWindowsToSpaces").map { unsafeBitCast($0, to: AddToSpaces.self) }
+            removeFromSpaces = dlsym(lib, "CGSRemoveWindowsFromSpaces").map { unsafeBitCast($0, to: RemoveFromSpaces.self) }
         } else {
             connection = 0
             copySpaces = nil
+            addToSpaces = nil
+            removeFromSpaces = nil
         }
     }
 
-    func start() {
+    func start(windows: @escaping () -> [NSPanel]) {
+        self.windowsProvider = windows
         let ws = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.activeSpaceDidChangeNotification,
                      NSWorkspace.didActivateApplicationNotification,
@@ -82,10 +93,10 @@ private final class FullscreenMonitor {
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.check() }
             })
-        // Fast check catches borderless fullscreen windows (games/browsers) that don't switch Spaces.
+        // Fast check catches new fullscreen Spaces and borderless fullscreen windows quickly.
         let timer = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.model.isPlaying, !self.model.isAsleep, !self.model.isLocked else { return }
+                guard let self, !self.model.isAsleep, !self.model.isLocked else { return }
                 self.check()
             }
         }
@@ -104,6 +115,52 @@ private final class FullscreenMonitor {
             NotificationCenter.default.removeObserver($0)
         }
         observers = []
+    }
+
+    /// Pins desktop-layer panels strictly to regular Desktop Spaces (`type == 0`), removing them
+    /// from fullscreen Spaces (`type == 4`) and their nested wall/tile Spaces so translucent
+    /// fullscreen apps never show wallpaper or lyrics bleeding behind them.
+    func pinToDesktopSpaces(_ panels: [NSPanel]) {
+        guard !panels.isEmpty, let copySpaces, let entries = copySpaces(connection) as? [[String: Any]] else { return }
+        var desktopIDs: [NSNumber] = []
+        var nonDesktopIDs: [NSNumber] = []
+        for entry in entries {
+            for space in (entry["Spaces"] as? [[String: Any]] ?? []) {
+                let type = space["type"] as? Int ?? -1
+                if let id = space["id64"] as? Int {
+                    if type == 0 {
+                        desktopIDs.append(NSNumber(value: id))
+                    } else {
+                        nonDesktopIDs.append(NSNumber(value: id))
+                    }
+                }
+                if let wall = space["WallSpace"] as? [String: Any], let wid = wall["id64"] as? Int {
+                    nonDesktopIDs.append(NSNumber(value: wid))
+                }
+                if let tlm = space["TileLayoutManager"] as? [String: Any],
+                   let tiles = tlm["TileSpaces"] as? [[String: Any]] {
+                    for tile in tiles {
+                        if let tid = tile["id64"] as? Int {
+                            nonDesktopIDs.append(NSNumber(value: tid))
+                        }
+                    }
+                }
+            }
+            if let cur = entry["Current Space"] as? [String: Any], (cur["type"] as? Int) != 0 {
+                if let id = cur["id64"] as? Int { nonDesktopIDs.append(NSNumber(value: id)) }
+                if let wall = cur["WallSpace"] as? [String: Any], let wid = wall["id64"] as? Int {
+                    nonDesktopIDs.append(NSNumber(value: wid))
+                }
+            }
+        }
+        let windowIDs = panels.filter { $0.windowNumber > 0 }.map { NSNumber(value: $0.windowNumber) }
+        guard !windowIDs.isEmpty else { return }
+        if !desktopIDs.isEmpty {
+            addToSpaces?(connection, windowIDs as CFArray, Array(Set(desktopIDs)) as CFArray)
+        }
+        if !nonDesktopIDs.isEmpty {
+            removeFromSpaces?(connection, windowIDs as CFArray, Array(Set(nonDesktopIDs)) as CFArray)
+        }
     }
 
     func check() {
@@ -133,7 +190,10 @@ private final class FullscreenMonitor {
             }
         }
 
-        // 2. Borderless fullscreen windows sitting on a desktop Space.
+        // 2. Pin desktop panels away from any fullscreen/wall/tile Spaces.
+        pinToDesktopSpaces(windowsProvider())
+
+        // 3. Borderless fullscreen windows sitting on a desktop Space.
         var allFullscreen = nativeSpaces
         if let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]] {
@@ -142,14 +202,13 @@ private final class FullscreenMonitor {
             for win in windows {
                 guard (win[kCGWindowLayer as String] as? Int) == 0,
                       let pid = win[kCGWindowOwnerPID as String] as? Int32, pid != myPID,
-                      let alpha = win[kCGWindowAlpha as String] as? Double, alpha > 0.9,
+                      let alpha = win[kCGWindowAlpha as String] as? Double, alpha > 0.2,
                       let owner = win[kCGWindowOwnerName as String] as? String,
                       !ignoredOwners.contains(owner),
                       let dict = win[kCGWindowBounds as String] as? NSDictionary,
                       let quartzRect = CGRect(dictionaryRepresentation: dict) else { continue }
                 for screen in screens {
                     guard let id = Self.displayID(of: screen), !allFullscreen.contains(id) else { continue }
-                    // Convert AppKit bottom-left frame to Quartz top-left coordinates.
                     let qScreen = CGRect(x: screen.frame.minX,
                                          y: mainHeight - screen.frame.maxY,
                                          width: screen.frame.width,
@@ -221,7 +280,24 @@ final class Surfaces {
         themeWatch = model.$theme.receive(on: RunLoop.main).sink { [weak self] _ in
             MainActor.assumeIsolated { self?.placeOverlay() }
         }
-        fullscreen.start()
+        fullscreen.start { [weak self] in
+            guard let self else { return [] }
+            var list = self.wallpapers.map(\.panel)
+            if self.mode == .wallpaper {
+                if let overlay = self.overlay { list.append(overlay) }
+                if let light = self.light { list.append(light) }
+            }
+            return list
+        }
+    }
+
+    private func desktopPanelsList() -> [NSPanel] {
+        var list = wallpapers.map(\.panel)
+        if mode == .wallpaper {
+            if let overlay { list.append(overlay) }
+            if let light { list.append(light) }
+        }
+        return list
     }
 
     func stop() {
@@ -264,15 +340,18 @@ final class Surfaces {
         panel.level = level
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
-        // Stationary + canJoinAllSpaces WITHOUT fullScreenAuxiliary keeps the panel strictly on desktop
-        // Spaces (never over fullscreen apps) and already rendered for instant reveal when swiping back.
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        // Do NOT set canJoinAllSpaces: fullscreen Spaces would inherit it and show through
+        // translucent fullscreen apps. FullscreenMonitor pins these strictly to Desktop Spaces (type 0).
+        panel.collectionBehavior = [.stationary, .ignoresCycle]
         return panel
     }
 
     private func refreshWallpaper() {
         let wanted = showsWallpaper ? NSScreen.screens : []
-        if wallpapers.map(\.panel.frame) == wanted.map(\.frame) { return }
+        if wallpapers.map(\.panel.frame) == wanted.map(\.frame) {
+            fullscreen.pinToDesktopSpaces(desktopPanelsList())
+            return
+        }
         wallpapers.forEach { $0.panel.close() }
         let level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
         wallpapers = wanted.map { screen in
@@ -282,6 +361,7 @@ final class Surfaces {
             panel.orderFrontRegardless()
             return (panel, id)
         }
+        fullscreen.pinToDesktopSpaces(desktopPanelsList())
     }
 
     private func refreshLight() {
@@ -299,6 +379,7 @@ final class Surfaces {
         }
         placeOverlay()
         light?.orderFrontRegardless()
+        fullscreen.pinToDesktopSpaces(desktopPanelsList())
     }
 
     private func showOverlay() {
@@ -307,7 +388,7 @@ final class Surfaces {
         overlay?.close()
         overlay = nil
         if mode == .wallpaper {
-            // Above desktop icons, behind all regular app windows, absent from fullscreen Spaces.
+            // Above desktop icons, behind all regular app windows, pinned strictly to Desktop Spaces.
             let level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
             overlay = desktopPanel(LiveStage(model: model, overlay: true, displayID: id), level: level, frame: frame)
         } else {
@@ -315,6 +396,7 @@ final class Surfaces {
         }
         placeOverlay()
         overlay?.orderFrontRegardless()
+        fullscreen.pinToDesktopSpaces(desktopPanelsList())
     }
 
     /// Messages use a full-height column; other themes use the whole screen.

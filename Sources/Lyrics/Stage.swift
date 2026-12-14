@@ -53,6 +53,11 @@ struct LiveStage: View {
         return model.fullscreenDisplays.contains(displayID)
     }
 
+    private var isNativeFullscreen: Bool {
+        guard overlay, !onLockScreen, windowTextSize == nil, hideInFullscreen, let displayID else { return false }
+        return model.fullscreenSpaceDisplays.contains(displayID)
+    }
+
     /// Nothing to show on screen: no frames are drawn.
     private var unseen: Bool {
         if model.isAsleep { return true }
@@ -67,11 +72,12 @@ struct LiveStage: View {
                 .id("\(font)\(matchSong)\(accentHex)\(sentHex)\(receivedHex)")
         }
         if overlay {
-            // In wallpaper mode, keep the desktop Space frame ready while native fullscreen hides it;
-            // in floating overlay mode, hide immediately when fullscreen is active.
-            let hideOverlayForFS = isFullscreen && mode != DisplayMode.wallpaper.rawValue
+            // Native fullscreen Spaces exclude wallpaper-mode panels via SkyLight Space pinning so they
+            // remain ready on Desktop Spaces for instant mid-swipe reveal. Hide immediately for floating
+            // overlays or borderless fullscreen windows sharing the Desktop Space.
+            let hideForFS = isFullscreen && (mode != DisplayMode.wallpaper.rawValue || !isNativeFullscreen)
             let quiet = windowTextSize != nil ? false : onLockScreen ? !model.isPlaying
-                : model.isTapping || model.coversLyrics || hideOverlayForFS || (hideWhenQuiet && !model.isPlaying)
+                : model.isTapping || model.coversLyrics || hideForFS || (hideWhenQuiet && !model.isPlaying)
             stage
                 .opacity(quiet ? 0 : 1)
                 // Stop immediately when music pauses; smooth transition only on style changes.
@@ -167,10 +173,15 @@ struct LiveEdgeLight: View {
         return model.fullscreenDisplays.contains(displayID)
     }
 
+    private var isNativeFullscreen: Bool {
+        guard hideInFullscreen, let displayID else { return false }
+        return model.fullscreenSpaceDisplays.contains(displayID)
+    }
+
     var body: some View {
         let paused = !model.isPlaying || model.coversLyrics || model.isTapping
             || model.isLocked || model.isAsleep || isFullscreen
-        let hideForFS = isFullscreen && mode != DisplayMode.wallpaper.rawValue
+        let hideForFS = isFullscreen && (mode != DisplayMode.wallpaper.rawValue || !isNativeFullscreen)
         let visible = model.isPlaying && !model.coversLyrics && !model.isTapping && !hideForFS
         TimelineView(.animation(minimumInterval: 1 / 20, paused: paused)) { context in
             let time = model.position(at: context.date)

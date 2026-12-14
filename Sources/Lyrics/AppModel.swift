@@ -364,9 +364,10 @@ final class AppModel: ObservableObject {
                     lastRotatedAt = Date()
                 }
             }
-            // Written on a change or a jump, and otherwise every ten seconds, to spare the disk.
+            // Written on a change or a real jump, and otherwise every ten seconds, to spare the disk.
             let key = "\(playback.track.id) \(playback.isPlaying)"
-            if key != logged.key || abs(drift) > 0.1 || Date().timeIntervalSince(logged.at) >= 10 {
+            let jumpThreshold = playback.player.hasCoarsePosition ? PlaybackClock.coarseSnapThreshold : 0.1
+            if key != logged.key || abs(drift) > jumpThreshold || Date().timeIntervalSince(logged.at) >= 10 {
                 logged = (key, Date())
                 SyncLog.write(String(format: "%@ pos=%.2f drift=%+.3f roundTrip=%.3f offset=%+.1f %@",
                                      playback.track.id, playback.position, changed ? 0 : drift,
