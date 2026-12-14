@@ -15,6 +15,6 @@
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAudioCaptureUsageDescription</key><string>kopi bar listens to your music player's sound to move in time with the beat. The sound stays on this Mac and is not saved.</string>
-  <key>NSAppleEventsUsageDescription</key><string>kopi bar reads the current song and playback position from compatible music players (Spotify, Music, Swinsian, Vox, VLC) to show lyrics in time.</string>
+  <key>NSAppleEventsUsageDescription</key><string>kopi bar reads the current song and playback position from compatible music players (Spotify, Music, Swinsian, Vox, Cog, VLC) to show lyrics in time.</string>
 </dict>
 </plist>

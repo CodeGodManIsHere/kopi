@@ -146,7 +146,11 @@ final class AppModel: ObservableObject {
                         guard let self else { return }
                         if name == "com.swinsian.Swinsian-Track-Playing",
                            let path = note.userInfo?["thumbnailPath"] as? String {
-                            Task { await self.bridge.updateSwinsianArtwork(path) }
+                            Task {
+                                await self.bridge.updateSwinsianArtwork(path)
+                                await MainActor.run { self.poll() }
+                            }
+                            return
                         }
                         self.poll()
                     }
@@ -348,13 +352,13 @@ final class AppModel: ObservableObject {
         case .playing(let playback):
             idleSince = nil
             activePlayer = playback.player
-            playerBundleID = playback.player.bundleID
+            playerBundleID = playback.bundleID
             if activePlayerName != playback.player.rawValue { activePlayerName = playback.player.rawValue }
 
             let changed = track?.id != playback.track.id
             let drift = clock.report(position: playback.position, at: playback.measuredAt,
                                      playing: playback.isPlaying, reset: changed,
-                                     coarse: playback.player.hasCoarsePosition)
+                                     coarse: playback.isCoarsePosition)
             if changed {
                 load(playback.track, player: playback.player, playing: playback.isPlaying,
                      localArtworkPath: playback.localArtworkPath)
@@ -366,7 +370,7 @@ final class AppModel: ObservableObject {
             }
             // Written on a change or a real jump, and otherwise every ten seconds, to spare the disk.
             let key = "\(playback.track.id) \(playback.isPlaying)"
-            let jumpThreshold = playback.player.hasCoarsePosition ? PlaybackClock.coarseSnapThreshold : 0.1
+            let jumpThreshold = playback.isCoarsePosition ? PlaybackClock.coarseSnapThreshold : 0.1
             if key != logged.key || abs(drift) > jumpThreshold || Date().timeIntervalSince(logged.at) >= 10 {
                 logged = (key, Date())
                 SyncLog.write(String(format: "%@ pos=%.2f drift=%+.3f roundTrip=%.3f offset=%+.1f %@",

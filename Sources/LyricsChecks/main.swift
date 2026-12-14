@@ -83,6 +83,18 @@ check(LyricOffset.normalized(0.1 + 0.1 + 0.1) == 0.3, "offset rounds cleanly to 
 check(LyricOffset.normalized(-0.01) == 0 && LyricOffset.label(for: -0.01) == "As the song has it", "zero offset formatted cleanly")
 check(LyricOffset.label(for: 0.1) == "0.1 s earlier" && LyricOffset.label(for: -0.2) == "0.2 s later", "offset labels match sign")
 
+let sonoraV1 = Data(#"{"state":"playing","position":42,"track":{"id":"abc","title":"Song","artists":["A","B"],"album":"Alb","cover":"https://example.com/c.jpg","duration":180}}"#.utf8)
+let parsedV1 = SonoraParser.parseCurrent(sonoraV1)
+check(parsedV1?.isPlaying == true && parsedV1?.position == 42 && parsedV1?.track.artist == "A, B" && parsedV1?.track.duration == 180, "sonora current v1 schema parsed")
+let sonoraFuture = Data(#"{"status":"Paused","position_ms":12550,"item":{"track_id":99,"name":"Next","artists":[{"name":"X"}],"album":{"title":"LP"},"artwork_url":"https://example.com/n.jpg","duration_ms":200000}}"#.utf8)
+let parsedFuture = SonoraParser.parseCurrent(sonoraFuture)
+check(parsedFuture?.isPlaying == false && parsedFuture?.position == 12.55 && parsedFuture?.track.id == "Sonora:99" && parsedFuture?.track.artist == "X" && parsedFuture?.track.album == "LP" && parsedFuture?.track.duration == 200, "sonora future schema variants parsed")
+check(SonoraParser.parseCurrent(Data(#"{"state":"stopped"}"#.utf8)) == nil, "sonora stopped returns nil")
+let sonoraQueue = Data(#"{"upcoming":[{"track":{"id":"q1","title":"Later","artist":"Solo","duration":120}}]}"#.utf8)
+check(SonoraParser.parseUpcoming(sonoraQueue)?.id == "Sonora:q1", "sonora upcoming queue parsed")
+let sonoraQueueAlt = Data(#"{"next":[{"id":"q2","name":"Alt","artist":"Duo","duration_ms":90000}]}"#.utf8)
+check(SonoraParser.parseUpcoming(sonoraQueueAlt)?.duration == 90, "sonora future queue schema parsed")
+
 let yrc = YRCParser.parse("""
 {"t":0,"c":[{"tx":"credit"}]}
 [1000,2000](1000,300,0)pa(1300,300,0)per (1600,400,0)boats (2000,500,0)fall

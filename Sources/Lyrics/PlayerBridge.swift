@@ -7,6 +7,7 @@ enum Player: String, CaseIterable, Sendable {
     case music = "Music"
     case swinsian = "Swinsian"
     case vox = "Vox"
+    case cog = "Cog"
     case vlc = "VLC"
 
     var bundleID: String {
@@ -16,16 +17,31 @@ enum Player: String, CaseIterable, Sendable {
         case .music: "com.apple.Music"
         case .swinsian: "com.swinsian.Swinsian"
         case .vox: "com.coppertino.Vox"
+        case .cog: "org.losnoco.Cog"
         case .vlc: "org.videolan.vlc"
         }
     }
 
-    /// Players that expose whole-second positions via their interface.
-    var hasCoarsePosition: Bool { self == .sonora || self == .vlc }
-
-    var isRunning: Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+    /// Finds the running instance, including beta/nightly bundle variants for Sonora.
+    func runningApplication() -> NSRunningApplication? {
+        if let exact = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
+            return exact
+        }
+        if self == .sonora {
+            return NSWorkspace.shared.runningApplications.first { Self.matchesSonora($0) }
+        }
+        return nil
     }
+
+    nonisolated static func matchesSonora(_ app: NSRunningApplication) -> Bool {
+        if let bid = app.bundleIdentifier?.lowercased(),
+           bid == "dev.nolight.sonora" || bid.hasPrefix("dev.nolight.sonora.") {
+            return true
+        }
+        return app.localizedName?.lowercased() == "sonora"
+    }
+
+    var isRunning: Bool { runningApplication() != nil }
 
     /// Resolves the player owning a prefixed track ID such as `Sonora:abc`.
     static func from(trackID: String) -> Player? {
@@ -46,12 +62,16 @@ enum Player: String, CaseIterable, Sendable {
 
 struct Playback: Sendable {
     var player: Player
+    /// Actual running bundle ID (supports nightly/beta variants for audio beat capture).
+    var bundleID: String
     var track: Track
     var position: Double
     /// The moment `position` was true.
     var measuredAt: Date
     var roundTrip: Double
     var isPlaying: Bool
+    /// True while a player has only reported whole-second positions.
+    var isCoarsePosition: Bool
     /// Local cover art file path when announced by a player such as Swinsian.
     var localArtworkPath: String?
 }
@@ -73,14 +93,19 @@ private struct EventError: Error { var code: Int }
 private let errAETimeout = -1712
 private let errAEAccessDenied = -1743
 
-/// Keeps a lightweight `sonora --json watch` stream alive while Sonora is running so
-/// play, pause, skip and seek updates arrive immediately.
+/// Keeps a lightweight `sonora watch` stream alive while Sonora is running so
+/// play, pause, skip and seek updates arrive immediately. If a future Sonora update
+/// changes CLI flags, it backs off cleanly and falls back to polling `current`.
 @MainActor
 final class SonoraWatcher {
+    private static let flagVariants: [[String]] = [["--json", "watch"], ["watch", "--json"], ["watch"]]
+    private var variantIndex = 0
     private var process: Process?
     private var pipe: Pipe?
     private var buffer = Data()
     private var observers: [NSObjectProtocol] = []
+    private var startedAt = Date.distantPast
+    private var retryAfter = Date.distantPast
     private let onEvent: () -> Void
 
     init(onEvent: @escaping () -> Void) {
@@ -91,13 +116,16 @@ final class SonoraWatcher {
         guard observers.isEmpty else { return }
         let ws = NSWorkspace.shared.notificationCenter
         observers.append(ws.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            guard app?.bundleIdentifier == Player.sonora.bundleID else { return }
-            MainActor.assumeIsolated { self?.ensureRunning() }
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  Player.matchesSonora(app) else { return }
+            MainActor.assumeIsolated {
+                self?.retryAfter = .distantPast
+                self?.ensureRunning()
+            }
         })
         observers.append(ws.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            guard app?.bundleIdentifier == Player.sonora.bundleID else { return }
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  Player.matchesSonora(app) else { return }
             MainActor.assumeIsolated { self?.stopProcess() }
         })
         ensureRunning()
@@ -111,15 +139,18 @@ final class SonoraWatcher {
     }
 
     func ensureRunning() {
-        guard process == nil, Player.sonora.isRunning, let exe = PlayerBridge.sonoraExecutable() else { return }
+        guard process == nil, Date() >= retryAfter,
+              Player.sonora.isRunning, let exe = PlayerBridge.sonoraExecutable() else { return }
+        let args = Self.flagVariants[variantIndex % Self.flagVariants.count]
         let proc = Process()
         let out = Pipe()
         proc.executableURL = exe
-        proc.arguments = ["--json", "watch"]
+        proc.arguments = args
         proc.standardOutput = out
         proc.standardError = FileHandle.nullDevice
         proc.standardInput = FileHandle.nullDevice
         buffer = Data()
+        startedAt = Date()
         out.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
             guard !chunk.isEmpty else { return }
@@ -128,21 +159,29 @@ final class SonoraWatcher {
                 self.consume(chunk)
             }
         }
-        proc.terminationHandler = { [weak self] _ in
+        proc.terminationHandler = { [weak self] ended in
             out.fileHandleForReading.readabilityHandler = nil
             Task { @MainActor [weak self] in
                 guard let self, self.process === proc else { return }
+                let ranFor = Date().timeIntervalSince(self.startedAt)
                 self.process = nil
                 self.pipe = nil
+                if ranFor < 3 {
+                    // Future CLI flag change or crash: cycle variant and back off so we never busy-loop.
+                    self.variantIndex = (self.variantIndex + 1) % Self.flagVariants.count
+                    self.retryAfter = Date().addingTimeInterval(30)
+                    SyncLog.write("sonora: watcher exited quickly (status \(ended.terminationStatus)), backing off 30s")
+                }
             }
         }
         do {
             try proc.run()
             process = proc
             pipe = out
-            SyncLog.write("sonora: watcher started")
+            SyncLog.write("sonora: watcher started (\(args.joined(separator: " ")))")
         } catch {
             out.fileHandleForReading.readabilityHandler = nil
+            retryAfter = Date().addingTimeInterval(30)
             SyncLog.write("sonora: watcher failed (\(error.localizedDescription))")
         }
     }
@@ -167,23 +206,50 @@ final class SonoraWatcher {
 }
 
 /// Reads playback state from compatible Mac music players using their documented interfaces:
-/// Sonora CLI, Spotify/Music AppleEvents, and Swinsian/Vox/VLC AppleScript.
-/// An actor, so waiting happens off the main thread and animation never stalls.
+/// Sonora CLI (future-proof schema/flag detection), Spotify/Music AppleEvents, and
+/// Swinsian/Vox/Cog/VLC AppleScript. Runs as an actor so polling never stalls animations.
 actor PlayerBridge {
     private var cache: [Player: Track] = [:]
     private var swinsianArtworkPath: String?
+    /// Tracks players that have emitted fractional seconds (automatically switches off coarse mode).
+    private var subsecondPlayers: Set<Player> = []
+    /// Cached working CLI flag order for Sonora `current` and `queue`.
+    private var sonoraCurrentArgs: [String] = ["--json", "current"]
+    private var sonoraQueueArgs: [String] = ["--json", "queue"]
     /// The player last read from, and how long it may stay silent before it counts as gone.
     private var followed: Player?
     private var patience = Patience(seconds: 10)
 
-    /// Locates the `sonora` binary bundled inside Sonora.app (or `/Applications/Sonora.app`).
+    /// Locates the `sonora` executable dynamically across app bundles (reading `CFBundleExecutable`)
+    /// and standard CLI install locations so future app updates/renames keep working.
     nonisolated static func sonoraExecutable() -> URL? {
-        if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Player.sonora.bundleID) {
-            let bundled = app.appendingPathComponent("Contents/MacOS/sonora")
-            if FileManager.default.isExecutableFile(atPath: bundled.path) { return bundled }
+        var candidates: [URL] = []
+        if let running = Player.sonora.runningApplication()?.bundleURL {
+            candidates.append(contentsOf: bundleExecutables(in: running))
         }
-        let fallback = URL(fileURLWithPath: "/Applications/Sonora.app/Contents/MacOS/sonora")
-        return FileManager.default.isExecutableFile(atPath: fallback.path) ? fallback : nil
+        if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Player.sonora.bundleID) {
+            candidates.append(contentsOf: bundleExecutables(in: app))
+        }
+        candidates.append(contentsOf: bundleExecutables(in: URL(fileURLWithPath: "/Applications/Sonora.app")))
+        candidates.append(contentsOf: bundleExecutables(in: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Sonora.app")))
+        candidates.append(URL(fileURLWithPath: "/opt/homebrew/bin/sonora"))
+        candidates.append(URL(fileURLWithPath: "/usr/local/bin/sonora"))
+        if let path = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in path.split(separator: ":") {
+                candidates.append(URL(fileURLWithPath: String(dir)).appendingPathComponent("sonora"))
+            }
+        }
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+
+    private nonisolated static func bundleExecutables(in appURL: URL) -> [URL] {
+        var urls: [URL] = []
+        if let info = NSDictionary(contentsOf: appURL.appendingPathComponent("Contents/Info.plist")),
+           let exe = info["CFBundleExecutable"] as? String, !exe.isEmpty {
+            urls.append(appURL.appendingPathComponent("Contents/MacOS/\(exe)"))
+        }
+        urls.append(appURL.appendingPathComponent("Contents/MacOS/sonora"))
+        return urls
     }
 
     func updateSwinsianArtwork(_ path: String?) {
@@ -202,10 +268,10 @@ actor PlayerBridge {
         var denied: Player?
         var stalled = false
         for player in order {
-            // Querying a closed app could launch it.
-            guard player.isRunning else { continue }
+            guard let app = player.runningApplication() else { continue }
+            let bundleID = app.bundleIdentifier ?? player.bundleID
             do {
-                let playback = try readPlayback(of: player)
+                let playback = try readPlayback(of: player, bundleID: bundleID)
                 if playback.isPlaying { return answer(player, playback) }
                 paused.append(playback)
             } catch let error as EventError where error.code == errAETimeout {
@@ -216,7 +282,6 @@ actor PlayerBridge {
                 continue
             }
         }
-        // A short stall is waited out rather than clearing the lyrics or switching players.
         if stalled, patience.keepWaiting(at: Date()) { return .unanswered }
         if let followed, let match = paused.first(where: { $0.player == followed }) {
             return answer(followed, match)
@@ -232,6 +297,14 @@ actor PlayerBridge {
         followed = player
         patience.answered()
         return .playing(playback)
+    }
+
+    private func detectCoarsePosition(_ position: Double, for player: Player) -> Bool {
+        if abs(position - position.rounded(.towardZero)) > 0.001 {
+            subsecondPlayers.insert(player)
+        }
+        if subsecondPlayers.contains(player) { return false }
+        return player == .sonora || player == .vlc
     }
 
     /// Play, pause or skip. Only ever called from a button press.
@@ -265,6 +338,13 @@ actor PlayerBridge {
             case .previous: "previous"
             }
             _ = try? runAppleScript(#"tell application id "com.coppertino.Vox" to \#(verb)"#)
+        case .cog:
+            let verb = switch command {
+            case .playPause: "pause"
+            case .next: "next"
+            case .previous: "previous"
+            }
+            _ = try? runAppleScript(#"tell application id "org.losnoco.Cog" to \#(verb)"#)
         case .vlc:
             let verb = switch command {
             case .playPause: "play"
@@ -292,6 +372,8 @@ actor PlayerBridge {
             _ = try? runAppleScript(#"tell application id "com.swinsian.Swinsian" to set player position to 0"#)
         case .vox:
             _ = try? runAppleScript(#"tell application id "com.coppertino.Vox" to set current time to 0"#)
+        case .cog:
+            _ = try? runAppleScript(#"tell application id "org.losnoco.Cog" to seek 0"#)
         case .vlc:
             _ = try? runAppleScript(#"tell application id "org.videolan.vlc" to set current time to 0"#)
         }
@@ -312,65 +394,24 @@ actor PlayerBridge {
     /// The song after the current one, so its lyrics and cover art can be fetched early.
     func upcoming(_ player: Player) -> Track? {
         switch player {
-        case .sonora:
-            return upcomingSonora()
-        case .music:
-            return upcomingMusic()
-        default:
-            return nil
+        case .sonora: upcomingSonora()
+        case .music: upcomingMusic()
+        default: nil
         }
     }
 
-    private func readPlayback(of player: Player) throws -> Playback {
+    private func readPlayback(of player: Player, bundleID: String) throws -> Playback {
         switch player {
-        case .sonora:
-            return try playbackSonora()
-        case .spotify, .music:
-            return try playbackAppleEvent(of: player)
-        case .swinsian:
-            return try playbackSwinsian()
-        case .vox:
-            return try playbackVox()
-        case .vlc:
-            return try playbackVLC()
+        case .sonora: try playbackSonora(bundleID: bundleID)
+        case .spotify, .music: try playbackAppleEvent(of: player, bundleID: bundleID)
+        case .swinsian: try playbackSwinsian(bundleID: bundleID)
+        case .vox: try playbackVox(bundleID: bundleID)
+        case .cog: try playbackCog(bundleID: bundleID)
+        case .vlc: try playbackVLC(bundleID: bundleID)
         }
     }
 
-    // MARK: - Sonora (official CLI)
-
-    private struct SonoraCurrent: Decodable {
-        var state: String
-        var position: Double?
-        var track: SonoraTrack?
-    }
-
-    private struct SonoraQueue: Decodable {
-        struct Item: Decodable { var track: SonoraTrack? }
-        var upcoming: [Item]?
-    }
-
-    private struct SonoraTrack: Decodable {
-        var id: String
-        var title: String
-        var artists: [String]?
-        var album: String?
-        var cover: String?
-        var duration: Double?
-
-        func toTrack() -> Track? {
-            guard !title.isEmpty, let duration, duration > 0, duration.isFinite else { return nil }
-            var found = Track(
-                id: "\(Player.sonora.rawValue):\(id)",
-                title: title,
-                artist: (artists ?? []).joined(separator: ", "),
-                album: album ?? "",
-                duration: duration,
-                spotifyID: nil,
-                bpmTag: nil)
-            found.artworkURL = cover
-            return found
-        }
-    }
+    // MARK: - Sonora (future-proof CLI)
 
     private func runSonora(_ args: [String], timeout: Double) -> (data: Data, elapsed: Double)? {
         guard let exe = Self.sonoraExecutable() else { return nil }
@@ -407,34 +448,54 @@ actor PlayerBridge {
         return (captured, Date().timeIntervalSince(start))
     }
 
-    private func playbackSonora() throws -> Playback {
+    private func playbackSonora(bundleID: String) throws -> Playback {
         let before = Date()
-        guard let result = runSonora(["--json", "current"], timeout: 1.5) else {
-            throw EventError(code: errAETimeout)
+        let variants = [sonoraCurrentArgs] + [["--json", "current"], ["current", "--json"], ["current"]]
+            .filter { $0 != sonoraCurrentArgs }
+        var matched: (data: Data, elapsed: Double)?
+        for args in variants {
+            guard let result = runSonora(args, timeout: 1.5) else { continue }
+            if SonoraParser.parseCurrent(result.data) != nil {
+                sonoraCurrentArgs = args
+                matched = result
+                break
+            }
+            if (try? JSONSerialization.jsonObject(with: result.data)) != nil {
+                // Valid JSON indicating stopped/idle; stop trying alternate flag orders.
+                sonoraCurrentArgs = args
+                throw EventError(code: 0)
+            }
         }
-        guard let payload = try? JSONDecoder().decode(SonoraCurrent.self, from: result.data),
-              payload.state == "playing" || payload.state == "paused",
-              let rawTrack = payload.track,
-              let track = rawTrack.toTrack(),
-              let position = payload.position, position.isFinite else {
-            throw EventError(code: 0)
-        }
-        cache[Player.sonora] = track
+        guard let result = matched else { throw EventError(code: errAETimeout) }
+        guard let snapshot = SonoraParser.parseCurrent(result.data) else { throw EventError(code: 0) }
+        cache[.sonora] = snapshot.track
         return Playback(
             player: .sonora,
-            track: track,
-            position: max(0, position),
+            bundleID: bundleID,
+            track: snapshot.track,
+            position: snapshot.position,
             measuredAt: before.addingTimeInterval(result.elapsed / 2),
             roundTrip: result.elapsed,
-            isPlaying: payload.state == "playing")
+            isPlaying: snapshot.isPlaying,
+            isCoarsePosition: detectCoarsePosition(snapshot.position, for: .sonora))
     }
 
     private func upcomingSonora() -> Track? {
-        guard Player.sonora.isRunning,
-              let result = runSonora(["--json", "queue"], timeout: 1.5),
-              let queue = try? JSONDecoder().decode(SonoraQueue.self, from: result.data),
-              let first = queue.upcoming?.first?.track else { return nil }
-        return first.toTrack()
+        guard Player.sonora.isRunning else { return nil }
+        let variants = [sonoraQueueArgs] + [["--json", "queue"], ["queue", "--json"], ["queue"]]
+            .filter { $0 != sonoraQueueArgs }
+        for args in variants {
+            guard let result = runSonora(args, timeout: 1.5) else { continue }
+            if let next = SonoraParser.parseUpcoming(result.data) {
+                sonoraQueueArgs = args
+                return next
+            }
+            if (try? JSONSerialization.jsonObject(with: result.data)) != nil {
+                sonoraQueueArgs = args
+                return nil
+            }
+        }
+        return nil
     }
 
     // MARK: - Spotify & Apple Music (AppleEvents)
@@ -458,23 +519,20 @@ actor PlayerBridge {
                      album: text("pAlb") ?? "", duration: duration, spotifyID: nil, bpmTag: nil)
     }
 
-    private func playbackAppleEvent(of player: Player) throws -> Playback {
+    private func playbackAppleEvent(of player: Player, bundleID: String) throws -> Playback {
         let state = try get("pPlS", from: player).enumCodeValue
-        // 'kPSS' is stopped.
         guard state != code("kPSS") else { throw EventError(code: 0) }
 
-        // Time the position request alone: the value was true about halfway through it.
         let before = Date()
         let position = try get("pPos", from: player)
         let roundTrip = Date().timeIntervalSince(before)
-        guard position.descriptorType != code("type") else { throw EventError(code: 0) } // missing value
+        guard position.descriptorType != code("type") else { throw EventError(code: 0) }
 
         let current = specifier("pTrk")
         let idCode = player == .spotify ? "ID  " : "pDID"
         guard let id = try get(idCode, of: current, from: player).stringValue else { throw EventError(code: 0) }
         let trackID = "\(player.rawValue):\(id)"
 
-        // Names and length are only asked for when the track changes.
         let track: Track
         if let cached = cache[player], cached.id == trackID {
             track = cached
@@ -488,7 +546,6 @@ actor PlayerBridge {
             let bpm = player == .music ? (try? get("pBPM", of: current, from: player).doubleValue) ?? 0 : 0
             var found = Track(
                 id: trackID, title: title, artist: try text("pArt"), album: try text("pAlb"),
-                // Spotify reports milliseconds, Music reports seconds.
                 duration: player == .spotify ? duration / 1000 : duration,
                 spotifyID: player == .spotify && id.hasPrefix("spotify:track:")
                     ? String(id.dropFirst("spotify:track:".count)) : nil,
@@ -497,14 +554,15 @@ actor PlayerBridge {
             track = found
             cache[player] = track
         }
-        return Playback(player: player, track: track, position: position.doubleValue,
+        return Playback(player: player, bundleID: bundleID, track: track, position: position.doubleValue,
                         measuredAt: before.addingTimeInterval(roundTrip / 2),
-                        roundTrip: roundTrip, isPlaying: state == code("kPSP"))
+                        roundTrip: roundTrip, isPlaying: state == code("kPSP"),
+                        isCoarsePosition: false)
     }
 
-    // MARK: - Swinsian, Vox & VLC (AppleScript)
+    // MARK: - Swinsian, Vox, Cog & VLC (AppleScript)
 
-    private func playbackSwinsian() throws -> Playback {
+    private func playbackSwinsian(bundleID: String) throws -> Playback {
         let before = Date()
         let script = """
         tell application id "com.swinsian.Swinsian"
@@ -536,13 +594,14 @@ actor PlayerBridge {
         let track = Track(id: "\(Player.swinsian.rawValue):\(id)", title: title, artist: artist,
                           album: album, duration: duration)
         cache[.swinsian] = track
-        return Playback(player: .swinsian, track: track, position: max(0, position),
+        return Playback(player: .swinsian, bundleID: bundleID, track: track, position: max(0, position),
                         measuredAt: before.addingTimeInterval(roundTrip / 2),
                         roundTrip: roundTrip, isPlaying: state == "playing",
+                        isCoarsePosition: false,
                         localArtworkPath: swinsianArtworkPath)
     }
 
-    private func playbackVox() throws -> Playback {
+    private func playbackVox(bundleID: String) throws -> Playback {
         let before = Date()
         let script = """
         tell application id "com.coppertino.Vox"
@@ -580,12 +639,61 @@ actor PlayerBridge {
         let track = Track(id: "\(Player.vox.rawValue):\(id)", title: title, artist: artist,
                           album: album, duration: duration)
         cache[.vox] = track
-        return Playback(player: .vox, track: track, position: max(0, position),
+        return Playback(player: .vox, bundleID: bundleID, track: track, position: max(0, position),
                         measuredAt: before.addingTimeInterval(roundTrip / 2),
-                        roundTrip: roundTrip, isPlaying: state == "playing")
+                        roundTrip: roundTrip, isPlaying: state == "playing",
+                        isCoarsePosition: false)
     }
 
-    private func playbackVLC() throws -> Playback {
+    private func playbackCog(bundleID: String) throws -> Playback {
+        let before = Date()
+        let script = """
+        tell application id "org.losnoco.Cog"
+            set pState to playback as text
+            if pState is "stopped" then return {"stopped"}
+            set t to current entry
+            set tname to name of t as text
+            set tartist to artist of t as text
+            set talbum to album of t as text
+            set tpath to ""
+            try
+                set tpath to location of t as text
+            end try
+            set tdur to 0
+            try
+                set tdur to duration of t as real
+            end try
+            set pos to 0
+            try
+                set pos to currentTime of t as real
+            end try
+            return {pState, pos, tpath, tname, tartist, talbum, tdur}
+        end tell
+        """
+        let desc = try runAppleScript(script)
+        let roundTrip = Date().timeIntervalSince(before)
+        guard desc.numberOfItems >= 7,
+              let state = desc.atIndex(1)?.stringValue?.lowercased(),
+              state == "playing" || state == "paused",
+              let position = desc.atIndex(2)?.doubleValue, position.isFinite,
+              let title = desc.atIndex(4)?.stringValue, !title.isEmpty,
+              let duration = desc.atIndex(7)?.doubleValue, duration > 0, duration.isFinite else {
+            throw EventError(code: 0)
+        }
+        let rawPath = desc.atIndex(3)?.stringValue ?? ""
+        let artist = desc.atIndex(5)?.stringValue ?? ""
+        let album = desc.atIndex(6)?.stringValue ?? ""
+        let id = rawPath.isEmpty ? "\(artist)|\(title)" : rawPath
+        let track = Track(id: "\(Player.cog.rawValue):\(id)", title: title, artist: artist,
+                          album: album, duration: duration)
+        cache[.cog] = track
+        return Playback(player: .cog, bundleID: bundleID, track: track, position: max(0, position),
+                        measuredAt: before.addingTimeInterval(roundTrip / 2),
+                        roundTrip: roundTrip, isPlaying: state == "playing",
+                        isCoarsePosition: false)
+    }
+
+    private func playbackVLC(bundleID: String) throws -> Playback {
         let before = Date()
         let script = """
         tell application id "org.videolan.vlc"
@@ -616,9 +724,10 @@ actor PlayerBridge {
         let track = Track(id: "\(Player.vlc.rawValue):\(id)", title: cleaned.title,
                           artist: cleaned.artist, album: "", duration: duration)
         cache[.vlc] = track
-        return Playback(player: .vlc, track: track, position: max(0, position),
+        return Playback(player: .vlc, bundleID: bundleID, track: track, position: max(0, position),
                         measuredAt: before.addingTimeInterval(roundTrip / 2),
-                        roundTrip: roundTrip, isPlaying: playing)
+                        roundTrip: roundTrip, isPlaying: playing,
+                        isCoarsePosition: detectCoarsePosition(position, for: .vlc))
     }
 
     private static func parseVLCTitle(_ raw: String) -> (artist: String, title: String) {
@@ -649,7 +758,6 @@ actor PlayerBridge {
         text.utf8.reduce(0) { ($0 << 8) | FourCharCode($1) }
     }
 
-    /// "property <name> of <container>", where no container means the application.
     private func specifier(_ property: String,
                            of container: NSAppleEventDescriptor = .null()) -> NSAppleEventDescriptor {
         let record = NSAppleEventDescriptor.record()
