@@ -21,20 +21,15 @@ struct MenuPanel: View {
     private static let rotateChoices: [Double] = [10, 15, 30, 60]
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                player
-                styles
-                switches
-                if model.track != nil, !model.isDemo { song }
-                footer
-            }
-            .padding(14)
+        VStack(spacing: 12) {
+            player
+            styles
+            switches
+            if model.track != nil, !model.isDemo { song }
+            footer
         }
-        .scrollIndicators(.never)
+        .padding(14)
         .frame(width: 348)
-        .frame(maxHeight: 560)
-        .fixedSize(horizontal: false, vertical: true)
         .background { backdrop }
         .preferredColorScheme(.dark)
         .onChange(of: theme) { model.chooseTheme() }
