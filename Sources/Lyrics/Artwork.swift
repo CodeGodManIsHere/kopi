@@ -6,11 +6,37 @@ struct Artwork {
     var image: NSImage
     var accent: Color?
 
+    /// Builds ordered candidate HTTPS URLs, upgrading small Google/YouTube thumbnails for crisp wallpapers.
+    static func candidateURLs(_ address: String) -> [URL] {
+        guard let original = URL(string: address), original.scheme == "https",
+              let host = original.host?.lowercased(), !host.isEmpty else { return [] }
+        if host.hasSuffix("googleusercontent.com") || host.hasSuffix("ggpht.com") {
+            let upgraded = address
+                .replacingOccurrences(of: #"=w\d+-h\d+"#, with: "=w1200-h1200", options: .regularExpression)
+                .replacingOccurrences(of: #"=s\d+(?=[-a-zA-Z0-9]*$)"#, with: "=s1200", options: .regularExpression)
+            if upgraded != address, let high = URL(string: upgraded) {
+                return [high, original]
+            }
+        }
+        return [original]
+    }
+
     static func load(_ address: String) async -> Artwork? {
-        // Only fetch covers over HTTPS from Spotify's picture servers.
-        guard let url = URL(string: address), url.scheme == "https",
-              url.host?.hasSuffix(".scdn.co") == true,
-              let (data, _) = try? await URLSession.shared.data(from: url) else { return nil }
+        for url in candidateURLs(address) {
+            var request = URLRequest(url: url, timeoutInterval: 8)
+            request.cachePolicy = .returnCacheDataElseLoad
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) ?? true,
+                  let made = make(data) else { continue }
+            return made
+        }
+        return nil
+    }
+
+    static func loadFile(_ path: String) -> Artwork? {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        guard ["png", "jpg", "jpeg", "webp", "tiff", "heic"].contains(ext),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
         return make(data)
     }
 

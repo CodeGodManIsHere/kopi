@@ -77,10 +77,10 @@ struct WindowStage: View {
 
     private var message: String {
         switch model.phase {
-        case .idle: "Play a song in Spotify or Music"
+        case .idle: "Play a song in Sonora, Spotify, Music or another compatible player"
         case .loading: "Looking for lyrics"
         case .message(let text): text
-        case .denied(let player): "kopi needs permission to read \(player)"
+        case .denied(let player): "kopi bar needs permission to read \(player)"
         case .ready: ""
         }
     }

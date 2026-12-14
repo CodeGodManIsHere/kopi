@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import LyricsCore
 
 /// The playing song's album cover as a wallpaper: its colors drift across the whole screen with the
@@ -58,31 +59,48 @@ struct CoverWallpaper: View {
     }
 }
 
-/// The wallpaper as it follows the player. It fades away when nothing plays, showing the Mac's own
-/// wallpaper again, which is never changed.
+/// The wallpaper as it follows the player:
+/// - Stops and hides immediately the instant music pauses.
+/// - Keeps showing the previous cover during track transitions/skips until the new cover loads,
+///   so the screen never flashes back to the Mac's default wallpaper between songs.
+/// - Pauses animation (0 CPU/GPU) whenever its display is in fullscreen while staying ready on the
+///   desktop Space for instant display as soon as the user transitions back to the desktop.
 struct LiveWallpaper: View {
     @ObservedObject var model: AppModel
     var onLockScreen = false
     var resting = false
+    var displayID: CGDirectDisplayID?
+    @AppStorage("hideInFullscreen") private var hideInFullscreen = true
     @Environment(\.accessibilityReduceMotion) private var still
 
-    private var unseen: Bool { model.isAsleep || (onLockScreen ? resting : model.isLocked) }
+    private var isDisplayFullscreen: Bool {
+        guard !onLockScreen, hideInFullscreen, let displayID else { return false }
+        return model.fullscreenDisplays.contains(displayID)
+    }
+
+    private var unseen: Bool {
+        model.isAsleep || isDisplayFullscreen || (onLockScreen ? resting : model.isLocked)
+    }
 
     var body: some View {
         let cover = model.artwork?.image
-        TimelineView(.animation(minimumInterval: 1 / 15, paused: !model.isPlaying || still || unseen)) { context in
+        let visible = model.isPlaying && cover != nil
+        TimelineView(.animation(minimumInterval: 1 / 15, paused: !visible || still || unseen)) { context in
             ZStack {
-                if let cover, model.isPlaying {
-                    CoverWallpaper(cover: cover, time: still ? 0 : model.position(at: context.date),
+                if let cover {
+                    CoverWallpaper(cover: cover,
+                                   time: still ? 0 : model.position(at: context.date),
                                    beat: still ? 0 : (model.listener.pulse(at: context.date) ?? 0) * model.punch)
-                        .id(model.track?.id)
+                        .id(ObjectIdentifier(cover))
                         .transition(.opacity)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(model.isPlaying ? .easeInOut(duration: 0.45) : nil, value: cover.map(ObjectIdentifier.init))
         }
-        .animation(.easeOut(duration: 0.8), value: model.track?.id)
-        .animation(.easeOut(duration: 0.8), value: model.isPlaying)
-        .animation(.easeOut(duration: 0.8), value: cover == nil)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // Hide immediately on pause; never linger into the old wallpaper or fade to default on skip.
+        .opacity(visible ? 1 : 0)
         .ignoresSafeArea()
     }
 }

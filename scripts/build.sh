@@ -24,9 +24,9 @@ swiftc $flags $link -o $out/LyricsChecks Sources/LyricsChecks/main.swift
 $out/LyricsChecks
 
 if [[ -d Sources/Lyrics ]] && ls Sources/Lyrics/*.swift >/dev/null 2>&1; then
-  app=$out/Kopi.app
+  app=$out/KopiBar.app
   mkdir -p $app/Contents/MacOS
-  swiftc $flags $link -parse-as-library -o $app/Contents/MacOS/Kopi Sources/Lyrics/*.swift
+  swiftc $flags $link -parse-as-library -o $app/Contents/MacOS/KopiBar Sources/Lyrics/*.swift
   cp scripts/Info.plist $app/Contents/Info.plist
   # Releases set the version; local builds keep the one in VERSION.
   version=${KOPI_VERSION:-$(<VERSION)}

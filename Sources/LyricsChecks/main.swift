@@ -69,6 +69,20 @@ check(clock.position(at: t0 + 3) == 40, "a seek applies at once")
 clock.report(position: 41, at: t0 + 4, playing: false)
 check(clock.position(at: t0 + 9) == 41, "clock holds while paused")
 
+var coarseClock = PlaybackClock()
+coarseClock.report(position: 100, at: t0, playing: true, reset: true, coarse: true)
+coarseClock.report(position: 100, at: t0 + 0.5, playing: true, coarse: true)
+check(abs(coarseClock.position(at: t0 + 0.5) - 100.5) < 0.001, "coarse clock does not snap back mid-second")
+coarseClock.report(position: 105, at: t0 + 1.0, playing: true, coarse: true)
+check(coarseClock.position(at: t0 + 1.0) == 105, "coarse clock snaps on real seek")
+coarseClock.report(position: 105, at: t0 + 1.0, playing: false, coarse: true)
+check(coarseClock.position(at: t0 + 4.0) == 105, "coarse clock holds immediately on pause")
+
+check(LyricOffset.defaultValue == 0.1, "default offset is 0.1s earlier")
+check(LyricOffset.normalized(0.1 + 0.1 + 0.1) == 0.3, "offset rounds cleanly to tenths")
+check(LyricOffset.normalized(-0.01) == 0 && LyricOffset.label(for: -0.01) == "As the song has it", "zero offset formatted cleanly")
+check(LyricOffset.label(for: 0.1) == "0.1 s earlier" && LyricOffset.label(for: -0.2) == "0.2 s later", "offset labels match sign")
+
 let yrc = YRCParser.parse("""
 {"t":0,"c":[{"tx":"credit"}]}
 [1000,2000](1000,300,0)pa(1300,300,0)per (1600,400,0)boats (2000,500,0)fall

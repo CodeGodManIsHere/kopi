@@ -88,16 +88,16 @@ struct LayoutPanel: View {
 }
 
 struct ScreenPanel: View {
-    @AppStorage("lockStyleButton") private var lockStyleButton = true
     @AppStorage("savePower") private var savePower = false
     let surfaces: Surfaces
-    @AppStorage("mode") private var mode = DisplayMode.overlay.rawValue
+    @AppStorage("mode") private var mode = DisplayMode.wallpaper.rawValue
     @AppStorage("screen") private var screen = ""
     @AppStorage("onTop") private var onTop = false
     @AppStorage("hidden") private var hidden = false
     @AppStorage("keepAwake") private var keepAwake = false
     @AppStorage("hideWhenQuiet") private var hideWhenQuiet = true
-    @AppStorage("lockScreen") private var lockScreen = false
+    @AppStorage("hideInFullscreen") private var hideInFullscreen = true
+    @AppStorage("lockScreen") private var lockScreen = true
     /// Counts display choices, so the switches redraw.
     @State private var lockDisplays = 0
 
@@ -107,7 +107,7 @@ struct ScreenPanel: View {
                 Text("Show lyrics")
                 KopiSegments(options: DisplayMode.allCases.map { ($0.rawValue, $0.rawValue) }, choice: $mode)
             }
-            if mode == DisplayMode.overlay.rawValue {
+            if mode != DisplayMode.window.rawValue {
                 LabeledContent("Display") {
                     KopiMenu(title: "Display",
                              options: [("Main display", "")] + NSScreen.screens.map { ($0.localizedName, $0.localizedName) },
@@ -121,6 +121,7 @@ struct ScreenPanel: View {
                     .disabled(hidden)
             }
             Toggle("Hide lyrics when no music is playing", isOn: $hideWhenQuiet)
+            Toggle("Pause wallpaper while an app is fullscreen", isOn: $hideInFullscreen)
             Toggle("Keep screen awake while music plays", isOn: $keepAwake)
             Toggle("Save power (20 frames a second instead of 30)", isOn: $savePower)
             Toggle("Show lyrics on the lock screen", isOn: $lockScreen)
@@ -131,9 +132,7 @@ struct ScreenPanel: View {
                         set: { LockScreen.set($0, display: display); lockDisplays += 1 }))
                         .padding(.leading, 14)
                 }
-                Toggle("Style list on the lock screen", isOn: $lockStyleButton)
-                    .padding(.leading, 14)
-                Text("Anyone who sees your locked Mac can read them. Uses a private macOS feature that an update can break. Move the pointer or press a key to see the password field. Keyboard shortcuts do not work while locked; use the buttons on the lock screen.")
+                Text("Anyone who sees your locked Mac can read them. Uses a private macOS feature that an update can break. Press a key to see the password field; clicking or moving the mouse keeps the lock screen effect open.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -264,12 +263,13 @@ struct SongPanel: View {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Lyric timing")
-                    Text(model.offset == 0 ? "As the song has it"
-                         : String(format: "%.1f s %@", abs(model.offset), model.offset > 0 ? "earlier" : "later"))
+                    Text(LyricOffset.label(for: model.offset))
                         .font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if model.offset != 0 { Button("Reset") { model.setOffset(0) } }
+                if abs(model.offset - LyricOffset.defaultValue) >= 0.05 {
+                    Button("Reset") { model.setOffset(LyricOffset.defaultValue) }
+                }
                 Button("Later") { model.setOffset(model.offset - 0.1) }
                 Button("Earlier") { model.setOffset(model.offset + 0.1) }
             }

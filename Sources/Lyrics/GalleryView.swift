@@ -4,12 +4,16 @@ import LyricsCore
 /// What each style is, for the gallery.
 struct StyleInfo: Identifiable {
     var theme: Theme?
-    var id: String { theme?.rawValue ?? "" }
+    var customID: String?
+    var id: String { customID ?? theme?.rawValue ?? "" }
     var name: String
     var blurb: String
     var colors: [Color]
 
     static let all: [StyleInfo] = [
+        StyleInfo(theme: nil, customID: AppModel.rotateThemeID, name: "Rotate",
+                  blurb: "Cycles smoothly through all styles on both wallpaper and lock screen.",
+                  colors: [Color(red: 0.03, green: 0.02, blue: 0.08), Color(red: 0.34, green: 0.16, blue: 0.62), Color(red: 0.92, green: 0.55, blue: 0.85)]),
         StyleInfo(theme: .messages, name: "Messages",
                   blurb: "The song as a conversation, with map cards for lines about places.",
                   colors: [Color(red: 0.012, green: 0.035, blue: 0.09), Color(red: 0.09, green: 0.28, blue: 0.62), Color(red: 0.55, green: 0.76, blue: 1.0)]),

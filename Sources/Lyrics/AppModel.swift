@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import LyricsCore
 
 @MainActor
@@ -11,16 +12,21 @@ final class AppModel: ObservableObject {
         case message(String)
     }
 
+    nonisolated static let rotateThemeID = "rotate"
+    nonisolated static let defaultRotateSeconds = 15.0
+
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var track: Track?
     @Published private(set) var features = SongFeatures()
     @Published private(set) var isPlaying = false
-    @Published private(set) var offset = 0.0
+    @Published private(set) var offset = LyricOffset.defaultValue
     @Published private(set) var isDemo = false
     @Published private(set) var source: LyricSource?
     @Published private(set) var theme = Theme.messages
     @Published private(set) var artwork: Artwork?
     @Published private(set) var hearing = "Waiting for music"
+    /// Active player display name (e.g. "Sonora", "Spotify", "Music").
+    @Published private(set) var activePlayerName: String?
     /// 0 calm to 1 intense, judged from the song unless set for it by hand.
     @Published private(set) var punch = 0.35
     /// The hand-set level for this song; negative means automatic.
@@ -39,12 +45,18 @@ final class AppModel: ObservableObject {
     @Published var isLocked = false
     /// True while the displays are asleep, when nothing at all can be seen.
     @Published private(set) var isAsleep = false
+    /// Displays currently showing a fullscreen Space (native macOS fullscreen).
+    @Published var fullscreenSpaceDisplays: Set<CGDirectDisplayID> = []
+    /// Displays currently covered by a fullscreen app (native Space or borderless fullscreen window).
+    @Published var fullscreenDisplays: Set<CGDirectDisplayID> = []
     /// Map pictures by place name, filled in as they are drawn.
     @Published private(set) var maps: [String: MapScene] = [:]
 
     private let bridge = PlayerBridge()
+    private lazy var sonoraWatcher = SonoraWatcher { [weak self] in self?.poll() }
     let listener = AudioListener()
-    private var player: String?
+    private var activePlayer: Player?
+    private var playerBundleID: String?
     private var checkedLine = -1
     private var awake: NSObjectProtocol?
     private var statsDate = Date()
@@ -54,19 +66,71 @@ final class AppModel: ObservableObject {
     private var demoStart = Date()
     private var observers: [NSObjectProtocol] = []
     private var timer: Timer?
+    private var rotateTimer: Timer?
+    private var lastRotatedAt = Date()
+    private var rotateIndex = 0
     private var isPolling = false
     private var pollAgain = false
     private var polled = Date.distantPast
     private var logged = (key: "", at: Date.distantPast)
     private var lookups: [Task<Void, Never>] = []
+    private var artworkCache: [String: Artwork] = [:]
+    private var artworkCacheOrder: [String] = []
+    private var idleSince: Date?
+
+    func isRotateMode() -> Bool {
+        let saved = UserDefaults.standard.string(forKey: "theme") ?? Self.rotateThemeID
+        return saved == Self.rotateThemeID
+    }
+
+    var rotateInterval: Double {
+        let value = UserDefaults.standard.double(forKey: "rotateSeconds")
+        return value >= 5 ? value : Self.defaultRotateSeconds
+    }
+
+    func isDisplayInFullscreen(_ screen: NSScreen?) -> Bool {
+        guard UserDefaults.standard.object(forKey: "hideInFullscreen") as? Bool ?? true,
+              let number = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        else { return false }
+        return fullscreenDisplays.contains(CGDirectDisplayID(number.uint32Value))
+    }
+
+    func isDisplayInNativeFullscreenSpace(_ screen: NSScreen?) -> Bool {
+        guard UserDefaults.standard.object(forKey: "hideInFullscreen") as? Bool ?? true,
+              let number = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        else { return false }
+        return fullscreenSpaceDisplays.contains(CGDirectDisplayID(number.uint32Value))
+    }
 
     func start() {
         guard timer == nil else { return }
+        if UserDefaults.standard.string(forKey: "theme") == nil {
+            UserDefaults.standard.set(Self.rotateThemeID, forKey: "theme")
+        }
+        // Start on a real theme immediately while in Rotate mode.
+        if isRotateMode() {
+            rotateIndex = Int.random(in: 0..<Theme.allCases.count)
+            theme = Theme.allCases[rotateIndex]
+            lastRotatedAt = Date()
+        } else {
+            chooseTheme()
+        }
+
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         // Lets macOS wake for this together with other work.
         timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+
+        let rotTimer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tickRotation() }
+        }
+        rotTimer.tolerance = 0.2
+        RunLoop.main.add(rotTimer, forMode: .common)
+        self.rotateTimer = rotTimer
+
         let workspace = NSWorkspace.shared.notificationCenter
         for (name, asleep) in [(NSWorkspace.screensDidSleepNotification, true),
                                (NSWorkspace.screensDidWakeNotification, false)] {
@@ -74,17 +138,62 @@ final class AppModel: ObservableObject {
                 MainActor.assumeIsolated { self?.isAsleep = asleep }
             })
         }
-        // Common mode keeps polling while the menu is open.
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
-        // Both players announce play, pause and track changes: react at once.
-        for name in ["com.spotify.client.PlaybackStateChanged", "com.apple.Music.playerInfo"] {
+        // React immediately to compatible players' distributed notifications.
+        for name in Player.notificationNames {
             observers.append(DistributedNotificationCenter.default().addObserver(
-                forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.poll() }
+                forName: Notification.Name(name), object: nil, queue: .main) { [weak self] note in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        if name == "com.swinsian.Swinsian-Track-Playing",
+                           let path = note.userInfo?["thumbnailPath"] as? String {
+                            Task { await self.bridge.updateSwinsianArtwork(path) }
+                        }
+                        self.poll()
+                    }
                 })
         }
+        sonoraWatcher.start()
         poll()
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        rotateTimer?.invalidate()
+        rotateTimer = nil
+        sonoraWatcher.stop()
+        listener.follow(nil)
+        keepScreenAwake(false)
+        let ws = NSWorkspace.shared.notificationCenter
+        let dist = DistributedNotificationCenter.default()
+        for observer in observers {
+            ws.removeObserver(observer)
+            dist.removeObserver(observer)
+        }
+        observers = []
+    }
+
+    /// Advances the active style periodically while in Rotate mode and playing.
+    /// Never writes to or leaves `"rotate"` mode on its own.
+    private func tickRotation() {
+        guard isRotateMode(), isPlaying, !isAsleep else { return }
+        if Date().timeIntervalSince(lastRotatedAt) >= rotateInterval {
+            advanceRotation()
+        }
+    }
+
+    func advanceRotation() {
+        guard isRotateMode() else { return }
+        let all = Theme.allCases
+        guard all.count > 1 else { return }
+        rotateIndex = (rotateIndex + 1) % all.count
+        let next = all[rotateIndex]
+        lastRotatedAt = Date()
+        if theme != next {
+            theme = next
+            SyncLog.write("rotate: \(next.rawValue)")
+            if case .ready(let timeline) = phase { draw(timeline) }
+        }
     }
 
     /// Where the song is at `date`, including the timing correction.
@@ -95,11 +204,16 @@ final class AppModel: ObservableObject {
         return clock.position(at: date) + offset
     }
 
-    /// Positive values show the lyrics earlier. Saved per song.
+    /// Positive values show the lyrics earlier. Saved both as the sticky default and for this song.
     func setOffset(_ value: Double) {
-        guard let track, !isDemo else { return }
-        offset = value
-        UserDefaults.standard.set(value, forKey: "offset.\(track.id)")
+        let clean = LyricOffset.normalized(value)
+        offset = clean
+        guard !isDemo else { return }
+        UserDefaults.standard.set(clean, forKey: "defaultOffset")
+        if let track {
+            UserDefaults.standard.set(clean, forKey: "offset.\(track.id)")
+        }
+        SyncLog.write(String(format: "offset set to %+.1f (default & %@)", clean, track?.id ?? "none"))
     }
 
     func setDemo(_ on: Bool) {
@@ -131,12 +245,25 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Applies the chosen theme, or picks one for this song.
+    /// Applies the chosen theme, keeps rotating in Rotate mode, or picks one for this song in Automatic.
     func chooseTheme() {
         chooseIntensity()
-        let chosen = Theme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "")
-        let next = chosen ?? Theme.automatic(features: features, lines: lines)
-        if theme != next { theme = next }
+        let saved = UserDefaults.standard.string(forKey: "theme") ?? Self.rotateThemeID
+        if saved == Self.rotateThemeID {
+            // Stay in Rotate mode and keep the current rotated theme (never reset to Automatic or Messages).
+            if let idx = Theme.allCases.firstIndex(of: theme) {
+                rotateIndex = idx
+            } else {
+                rotateIndex = 0
+                theme = Theme.allCases[0]
+            }
+        } else if let chosen = Theme(rawValue: saved) {
+            if theme != chosen { theme = chosen }
+        } else {
+            // Empty string explicitly means "Automatic" (song-reactive style).
+            let next = Theme.automatic(features: features, lines: lines)
+            if theme != next { theme = next }
+        }
         if case .ready(let timeline) = phase { draw(timeline) }
     }
 
@@ -176,14 +303,16 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Every half second while music plays; every two seconds otherwise, since both players
-    /// announce play and track changes themselves.
+    /// Every half second while music plays; every 1.9 seconds otherwise.
+    /// During a short idle grace period right after playback, poll quickly to catch track hand-offs.
     private func tick() {
-        if isPlaying || Date().timeIntervalSince(polled) >= 1.9 { poll() }
+        let fastGrace = idleSince != nil
+        if isPlaying || fastGrace || Date().timeIntervalSince(polled) >= 1.9 { poll() }
     }
 
-    private func poll() {
+    func poll() {
         guard !isDemo else { return }
+        sonoraWatcher.ensureRunning()
         // One question at a time; remember that another was wanted.
         guard !isPolling else { pollAgain = true; return }
         isPolling = true
@@ -202,16 +331,39 @@ final class AppModel: ObservableObject {
         case .unanswered:
             break
         case .idle:
+            // If a player momentarily reports stopped between tracks (song end or manual skip) while still running,
+            // give it a brief grace window so we don't flash back to the default wallpaper.
+            if isPlaying, let activePlayer, activePlayer.isRunning {
+                let since = idleSince ?? Date()
+                idleSince = since
+                if Date().timeIntervalSince(since) < 1.2 {
+                    return
+                }
+            }
+            idleSince = nil
             clear(to: .idle)
         case .denied(let player):
+            idleSince = nil
             clear(to: .denied(player.rawValue))
         case .playing(let playback):
-            player = playback.track.id.hasPrefix("Spotify:") ? "com.spotify.client" : "com.apple.Music"
+            idleSince = nil
+            activePlayer = playback.player
+            playerBundleID = playback.player.bundleID
+            if activePlayerName != playback.player.rawValue { activePlayerName = playback.player.rawValue }
+
             let changed = track?.id != playback.track.id
             let drift = clock.report(position: playback.position, at: playback.measuredAt,
-                                     playing: playback.isPlaying, reset: changed)
-            if changed { load(playback.track) }
-            if isPlaying != playback.isPlaying { isPlaying = playback.isPlaying }
+                                     playing: playback.isPlaying, reset: changed,
+                                     coarse: playback.player.hasCoarsePosition)
+            if changed {
+                load(playback.track, player: playback.player, playing: playback.isPlaying,
+                     localArtworkPath: playback.localArtworkPath)
+            } else if isPlaying != playback.isPlaying {
+                isPlaying = playback.isPlaying
+                if playback.isPlaying && isRotateMode() {
+                    lastRotatedAt = Date()
+                }
+            }
             // Written on a change or a jump, and otherwise every ten seconds, to spare the disk.
             let key = "\(playback.track.id) \(playback.isPlaying)"
             if key != logged.key || abs(drift) > 0.1 || Date().timeIntervalSince(logged.at) >= 10 {
@@ -227,7 +379,7 @@ final class AppModel: ObservableObject {
     func listen() {
         keepScreenAwake(UserDefaults.standard.bool(forKey: "keepAwake") && isPlaying)
         let wanted = UserDefaults.standard.object(forKey: "listen") as? Bool ?? true
-        listener.follow(wanted && isPlaying && !isDemo ? player : nil)
+        listener.follow(wanted && isPlaying && !isDemo ? playerBundleID : nil)
         let status = !wanted ? "Off" : !isPlaying || isDemo ? "Waiting for music"
             : listener.pulse(at: Date()) != nil ? "Hearing beats" : "No beat heard, using tempo"
         if hearing != status { hearing = status }
@@ -257,7 +409,8 @@ final class AppModel: ObservableObject {
     var songPosition: Double { position(at: Date()) - (isDemo ? 0 : offset) }
 
     private var followedPlayer: Player? {
-        track.map { $0.id.hasPrefix(Player.spotify.rawValue) ? .spotify : .music }
+        if let activePlayer { return activePlayer }
+        return track.flatMap { Player.from(trackID: $0.id) }
     }
 
     func control(_ command: PlayerCommand) {
@@ -294,20 +447,21 @@ final class AppModel: ObservableObject {
 
     /// Loads this song's lyrics again after the word timing setting changes.
     func reload() {
-        if let track, !isDemo { load(track) }
+        guard let track, !isDemo, let player = followedPlayer else { return }
+        load(track, player: player, playing: isPlaying, localArtworkPath: nil)
     }
 
     func removeTiming() {
-        guard let track else { return }
+        guard let track, let player = followedPlayer else { return }
         TimingStore().remove(for: track)
-        load(track)
+        load(track, player: player, playing: isPlaying, localArtworkPath: nil)
     }
 
     /// Forgets the saved answer for this song and asks the sources again.
     func lookAgain() {
-        guard let track, !isDemo else { return }
+        guard let track, !isDemo, let player = followedPlayer else { return }
         LyricsStore().forget(track)
-        load(track)
+        load(track, player: player, playing: isPlaying, localArtworkPath: nil)
     }
 
     /// Measurement only: how far the nearest heard onset is from where a lyric line should start.
@@ -324,6 +478,16 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func cacheArtwork(_ found: Artwork, for trackID: String) {
+        artworkCache[trackID] = found
+        artworkCacheOrder.removeAll { $0 == trackID }
+        artworkCacheOrder.append(trackID)
+        while artworkCacheOrder.count > 12 {
+            let evicted = artworkCacheOrder.removeFirst()
+            artworkCache.removeValue(forKey: evicted)
+        }
+    }
+
     private func clear(to newPhase: Phase) {
         lookups.forEach { $0.cancel() }
         lookups = []
@@ -331,6 +495,9 @@ final class AppModel: ObservableObject {
         drawingNames = []
         if track != nil { track = nil }
         if source != nil { source = nil }
+        activePlayer = nil
+        playerBundleID = nil
+        if activePlayerName != nil { activePlayerName = nil }
         lines = []
         words = WordTrack(lines: [])
         artwork = nil
@@ -339,61 +506,100 @@ final class AppModel: ObservableObject {
         if phase != newPhase { phase = newPhase }
     }
 
-    private func load(_ newTrack: Track) {
-        clear(to: .loading)
+    /// Loads a new track while keeping the previous cover artwork on screen until the new one is ready,
+    /// and never flipping `isPlaying` off during a track change or manual skip.
+    private func load(_ newTrack: Track, player: Player, playing: Bool, localArtworkPath: String?) {
+        lookups.forEach { $0.cancel() }
+        lookups = []
+        drawing?.cancel()
+        drawingNames = []
+        lines = []
+        words = WordTrack(lines: [])
+        if source != nil { source = nil }
         track = newTrack
         checkedLine = -1
         features = SongFeatures()
-        offset = UserDefaults.standard.double(forKey: "offset.\(newTrack.id)")
+
+        // Stick with the user's saved offset for this song or the sticky default (0.1 s earlier).
+        let defaults = UserDefaults.standard
+        let savedOffset = (defaults.object(forKey: "offset.\(newTrack.id)") as? Double)
+            ?? (defaults.object(forKey: "defaultOffset") as? Double)
+            ?? LyricOffset.defaultValue
+        offset = LyricOffset.normalized(savedOffset)
+
+        // Update playing state directly without clearing through false on transitions.
+        if isPlaying != playing { isPlaying = playing }
+        phase = .loading
+
+        // Use prefetched artwork immediately if available; otherwise keep showing the previous cover
+        // until the new cover finishes loading so the wallpaper never flashes back to default.
+        let cachedCover = artworkCache[newTrack.id]
+        if let cachedCover {
+            SongStyle.albumAccent = cachedCover.accent
+            artwork = cachedCover
+        }
 
         lookups = [
             Task { [bridge] in
+                if cachedCover != nil { return }
                 var found: Artwork?
                 if let address = newTrack.artworkURL {
                     found = await Artwork.load(address)
-                } else if newTrack.id.hasPrefix(Player.music.rawValue + ":"), let data = await bridge.musicCover() {
+                } else if player == .music, let data = await bridge.musicCover() {
                     found = Artwork.make(data)
+                } else if let localArtworkPath {
+                    found = Artwork.loadFile(localArtworkPath)
                 }
-                guard let found, !Task.isCancelled else { return }
-                SongStyle.albumAccent = found.accent
-                artwork = found
+                guard !Task.isCancelled else { return }
+                if let found {
+                    cacheArtwork(found, for: newTrack.id)
+                    SongStyle.albumAccent = found.accent
+                    artwork = found
+                } else if artwork == nil {
+                    SongStyle.albumAccent = nil
+                }
+                // Note: if artwork fetch transiently failed during song transition, keep the existing
+                // cover rather than flashing the default wallpaper.
             },
-            Task { [lyricsStore] in
+            Task { [weak self, lyricsStore] in
                 while !Task.isCancelled {
                     do {
                         let result = try await lyricsStore.lyrics(
                             for: newTrack, useTapped: UserDefaults.standard.bool(forKey: "wordTiming"),
                             early: { [weak self] lines, from in
-                                // Cancelled once the song changes or the final answer is in.
                                 guard let self, !Task.isCancelled else { return }
-                                source = from
-                                show(lines)
+                                self.source = from
+                                self.show(lines)
                                 SyncLog.write("\(newTrack.id) lyrics=\(from.rawValue) lines=\(lines.count) early")
                             })
-                        guard !Task.isCancelled else { return }
+                        guard let self, !Task.isCancelled else { return }
                         switch result {
                         case .synced(let lines, let from):
-                            source = from
-                            show(lines)
+                            self.source = from
+                            self.show(lines)
                             SyncLog.write("\(newTrack.id) lyrics=\(from.rawValue) lines=\(lines.count)")
-                        case .untimed: phase = .message("This song's lyrics are not timed")
-                        case .instrumental: phase = .message("Instrumental")
-                        case .notFound: phase = .message("No lyrics found")
+                        case .untimed: self.phase = .message("This song's lyrics are not timed")
+                        case .instrumental: self.phase = .message("Instrumental")
+                        case .notFound: self.phase = .message("No lyrics found")
                         }
                         return
                     } catch {
-                        guard !Task.isCancelled else { return }
-                        phase = .message("Can't reach the lyrics service, retrying")
+                        guard let self, !Task.isCancelled else { return }
+                        self.phase = .message("Can't reach the lyrics service, retrying")
                         try? await Task.sleep(for: .seconds(10))
                     }
                 }
             },
             Task { [bridge, lyricsStore, featureStore] in
                 // Give the current song's own lookups a head start.
-                try? await Task.sleep(for: .seconds(4))
-                guard !Task.isCancelled, newTrack.id.hasPrefix(Player.music.rawValue + ":"),
-                      let next = await bridge.upcoming(.music) else { return }
-                // The answers land in the cache, ready when that song starts.
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, player == .music || player == .sonora,
+                      let next = await bridge.upcoming(player) else { return }
+                // Prefetch cover art so track ends and skips transition with zero wallpaper flash.
+                if let url = next.artworkURL, artworkCache[next.id] == nil,
+                   let cover = await Artwork.load(url), !Task.isCancelled {
+                    cacheArtwork(cover, for: next.id)
+                }
                 _ = try? await lyricsStore.lyrics(for: next)
                 _ = await featureStore.features(for: next)
                 SyncLog.write("\(next.id) fetched early")

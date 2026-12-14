@@ -25,6 +25,8 @@ struct LiveStage: View {
     var windowTextSize: Double?
     /// Set by the lock screen while its lyrics are out of the way.
     var resting = false
+    /// Display hosting this overlay/wallpaper stage (used to pause when that display is fullscreen).
+    var displayID: CGDirectDisplayID?
     @AppStorage("wordByWord") private var wordByWord = true
     @AppStorage("showMaps") private var showMaps = true
     @AppStorage("textSize") private var textSize = BubbleSize.medium.rawValue
@@ -32,9 +34,11 @@ struct LiveStage: View {
     @AppStorage("wordEffects") private var wordEffects = true
     @AppStorage("cameraMotion") private var cameraMotion = true
     @AppStorage("hideWhenQuiet") private var hideWhenQuiet = true
+    @AppStorage("hideInFullscreen") private var hideInFullscreen = true
     @AppStorage("darkStage") private var darkStage = true
+    @AppStorage("mode") private var mode = DisplayMode.wallpaper.rawValue
     @Environment(\.accessibilityReduceMotion) private var still
-    @AppStorage("coverWallpaper") private var coverWallpaper = false
+    @AppStorage("coverWallpaper") private var coverWallpaper = true
     // Watched so the pace changes at once.
     @AppStorage("savePower") private var savePower = false
     // Watched so a change in the look redraws even while paused.
@@ -44,12 +48,17 @@ struct LiveStage: View {
     @AppStorage("sentHex") private var sentHex = ""
     @AppStorage("receivedHex") private var receivedHex = ""
 
+    private var isFullscreen: Bool {
+        guard overlay, !onLockScreen, windowTextSize == nil, hideInFullscreen, let displayID else { return false }
+        return model.fullscreenDisplays.contains(displayID)
+    }
+
     /// Nothing to show on screen: no frames are drawn.
     private var unseen: Bool {
         if model.isAsleep { return true }
         // The lyrics window can be seen whenever the displays are awake.
         guard overlay, windowTextSize == nil else { return false }
-        return onLockScreen ? resting : model.isTapping || model.coversLyrics || model.isLocked
+        return onLockScreen ? resting : model.isTapping || model.coversLyrics || model.isLocked || isFullscreen
     }
 
     var body: some View {
@@ -58,15 +67,15 @@ struct LiveStage: View {
                 .id("\(font)\(matchSong)\(accentHex)\(sentHex)\(receivedHex)")
         }
         if overlay {
-            // Nothing sits on the desktop while no music plays.
-            // Also out of the way while the user is tapping, or using the Kopi window on this display.
+            // In wallpaper mode, keep the desktop Space frame ready while native fullscreen hides it;
+            // in floating overlay mode, hide immediately when fullscreen is active.
+            let hideOverlayForFS = isFullscreen && mode != DisplayMode.wallpaper.rawValue
             let quiet = windowTextSize != nil ? false : onLockScreen ? !model.isPlaying
-                : model.isTapping || model.coversLyrics || (hideWhenQuiet && !model.isPlaying)
+                : model.isTapping || model.coversLyrics || hideOverlayForFS || (hideWhenQuiet && !model.isPlaying)
             stage
                 .opacity(quiet ? 0 : 1)
-                // Lingers on the way out when the music pauses; clears fast for the kopi window.
-                .animation(.easeOut(duration: quiet && !model.coversLyrics && !model.isTapping ? 0.9 : 0.35),
-                           value: quiet)
+                // Stop immediately when music pauses; smooth transition only on style changes.
+                .animation(quiet ? nil : .easeOut(duration: 0.2), value: quiet)
         } else if model.theme == .messages {
             stage
                 .aspectRatio(9 / 17, contentMode: .fit)
@@ -148,12 +157,22 @@ struct StatusPill: View {
 
 struct LiveEdgeLight: View {
     @ObservedObject var model: AppModel
+    var displayID: CGDirectDisplayID?
+    @AppStorage("hideInFullscreen") private var hideInFullscreen = true
+    @AppStorage("mode") private var mode = DisplayMode.wallpaper.rawValue
     @Environment(\.accessibilityReduceMotion) private var still
 
+    private var isFullscreen: Bool {
+        guard hideInFullscreen, let displayID else { return false }
+        return model.fullscreenDisplays.contains(displayID)
+    }
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 20,
-                                paused: !model.isPlaying || model.coversLyrics || model.isTapping
-                                    || model.isLocked || model.isAsleep)) { context in
+        let paused = !model.isPlaying || model.coversLyrics || model.isTapping
+            || model.isLocked || model.isAsleep || isFullscreen
+        let hideForFS = isFullscreen && mode != DisplayMode.wallpaper.rawValue
+        let visible = model.isPlaying && !model.coversLyrics && !model.isTapping && !hideForFS
+        TimelineView(.animation(minimumInterval: 1 / 20, paused: paused)) { context in
             let time = model.position(at: context.date)
             let line = model.words.index(at: time).map { model.words.stars[$0].word.start }
             // With less motion the light holds one steady glow.
@@ -162,9 +181,8 @@ struct LiveEdgeLight: View {
                       heard: still ? nil : model.listener.pulse(at: context.date), punch: still ? 0 : model.punch)
                 .opacity(quietFade(at: time))
         }
-        // Nothing glows while music is paused or absent.
-        .opacity(model.isPlaying && !model.coversLyrics && !model.isTapping ? 1 : 0)
-        .animation(.easeInOut(duration: 0.6), value: model.isPlaying)
+        // Stops immediately when music is paused or absent.
+        .opacity(visible ? 1 : 0)
         .ignoresSafeArea()
     }
 

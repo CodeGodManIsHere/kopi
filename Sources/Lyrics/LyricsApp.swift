@@ -79,18 +79,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch action {
         case .lyrics: flip("hidden", default: false)
         case .edgeLight: flip("edgeLight", default: true)
-        case .lockScreen: flip("lockScreen", default: false)
+        case .lockScreen: flip("lockScreen", default: true)
         case .wordEffects: flip("wordEffects", default: true)
         case .maps:
             flip("showMaps", default: true)
             model.chooseTheme()
         case .nextStyle:
-            let all = Theme.allCases
-            let now = Theme(rawValue: defaults.string(forKey: "theme") ?? "") ?? model.theme
-            let next = all[((all.firstIndex(of: now) ?? 0) + 1) % all.count]
-            defaults.set(next.rawValue, forKey: "theme")
-            model.chooseTheme()
-        case .openKopi: showControls()
+            if model.isRotateMode() {
+                model.advanceRotation()
+            } else {
+                let all = Theme.allCases
+                let now = Theme(rawValue: defaults.string(forKey: "theme") ?? "") ?? model.theme
+                let next = all[((all.firstIndex(of: now) ?? 0) + 1) % all.count]
+                defaults.set(next.rawValue, forKey: "theme")
+                model.chooseTheme()
+            }
+        case .openKopi:
+            // Menu-bar-only app: no standalone window to open.
+            break
         }
         if action == .lyrics || action == .edgeLight { surfaces.refresh() }
         SyncLog.write("shortcut: \(action.rawValue)")
@@ -183,33 +189,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     static func quit(_ model: AppModel) {
-        model.listener.follow(nil)
+        current?.surfaces.stop()
+        model.stop()
         NSApp.terminate(nil)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        surfaces.stop()
+        model.stop()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.current = self
+        UserDefaults.standard.register(defaults: [
+            "theme": AppModel.rotateThemeID,
+            "rotateSeconds": AppModel.defaultRotateSeconds,
+            "defaultOffset": LyricOffset.defaultValue,
+            "coverWallpaper": true,
+            "lockScreen": true,
+            "mode": DisplayMode.wallpaper.rawValue,
+            "hideInFullscreen": true,
+            "hideWhenQuiet": true,
+            "edgeLight": true,
+            "wordEffects": true,
+            "wordByWord": true,
+            "showMaps": true,
+            "cameraMotion": true,
+            "listen": true,
+        ])
         if CommandLine.arguments.contains("--demo") { model.setDemo(true) }
-        // A fresh launch always shows the lyrics.
+        // A fresh launch always shows the lyrics on wallpaper/lockscreen.
         UserDefaults.standard.set(false, forKey: "hidden")
-        // A Dock icon, so the settings are always easy to reach.
-        NSApp.setActivationPolicy(.regular)
+        // Menu-bar-only agent: no Dock icon and no standalone app window.
+        NSApp.setActivationPolicy(.accessory)
         surfaces.moved = { [weak self] in self?.placeBrowsing() }
         surfaces.refresh()
         lockScreen = LockScreen(model: model)
-        updater.isLocked = { [weak self] in self?.lockScreen?.isLocked == true }
-        updater.start()
         hotKeys.perform = { [weak self] in self?.perform($0) }
         hotKeys.start()
         model.start()
-        // `--no-window` is for measuring the lyrics alone.
-        if !CommandLine.arguments.contains("--no-window") { showControls() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // Clicking the Dock icon or opening the app again shows the settings.
-        showControls()
-        return false
+        false
     }
 }
 
@@ -219,7 +241,7 @@ struct LyricsApp: App {
     /// The icon's shape in one color, which macOS tints for the menu bar.
     private static let glyph: NSImage = {
         let image = Bundle.main.url(forResource: "MenuBar", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
-            ?? NSImage(systemSymbolName: "waveform", accessibilityDescription: "kopi")!
+            ?? NSImage(systemSymbolName: "waveform", accessibilityDescription: "kopi bar")!
         image.size = NSSize(width: 18, height: 18)
         image.isTemplate = true
         return image
@@ -229,29 +251,9 @@ struct LyricsApp: App {
         MenuBarExtra {
             MenuPanel(model: delegate.model, delegate: delegate)
         } label: {
-            Image(nsImage: Self.glyph).accessibilityLabel("kopi")
+            Image(nsImage: Self.glyph).accessibilityLabel("kopi bar")
         }
-        // A panel rather than a plain menu, so it can show the cover and playback buttons.
+        // A panel rather than a plain menu, so it can show the cover, playback buttons and settings.
         .menuBarExtraStyle(.window)
-        .commands {
-            CommandGroup(replacing: .appSettings) {
-                Button("Settings…") { delegate.showSettings() }.keyboardShortcut(",")
-            }
-            CommandGroup(after: .appInfo) {
-                Button("Check for Updates…") {
-                    delegate.showSettings()
-                    Task { await delegate.updater.check() }
-                }
-            }
-            CommandGroup(replacing: .help) {
-                Button("How to Use kopi") {
-                    UserDefaults.standard.set(false, forKey: "welcomed")
-                    delegate.showControls()
-                }
-            }
-            CommandGroup(before: .windowList) {
-                Button("Open kopi") { delegate.showControls() }.keyboardShortcut("0")
-            }
-        }
     }
 }
