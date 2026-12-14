@@ -1,5 +1,4 @@
 import SwiftUI
-import ServiceManagement
 import LyricsCore
 
 /// The panel under the menu bar icon: the entire kopi bar interface (no separate app window or Dock icon).
@@ -15,15 +14,11 @@ struct MenuPanel: View {
     @AppStorage("wordEffects") private var wordEffects = true
     @AppStorage("wordTiming") private var wordTiming = false
     @AppStorage("lockScreen") private var lockScreen = true
-    @AppStorage("keepAwake") private var keepAwake = false
     @AppStorage("coverWallpaper") private var coverWallpaper = true
     @AppStorage("mode") private var mode = DisplayMode.wallpaper.rawValue
-    @AppStorage("hideInFullscreen") private var hideInFullscreen = true
     @AppStorage("rotateSeconds") private var rotateSeconds = AppModel.defaultRotateSeconds
 
-    @State private var atLogin = SMAppService.mainApp.status == .enabled
-    @State private var loginProblem: String?
-    @State private var showSettings = false
+    private static let rotateChoices: [Double] = [10, 15, 30, 60]
 
     var body: some View {
         ScrollView {
@@ -32,15 +27,13 @@ struct MenuPanel: View {
                 styles
                 switches
                 if model.track != nil, !model.isDemo { song }
-                if showSettings { settingsSection }
-                if let loginProblem { Text(loginProblem).font(.caption).foregroundStyle(.secondary) }
                 footer
             }
             .padding(14)
         }
         .scrollIndicators(.never)
         .frame(width: 348)
-        .frame(maxHeight: showSettings ? 680 : 560)
+        .frame(maxHeight: 560)
         .fixedSize(horizontal: false, vertical: true)
         .background { backdrop }
         .preferredColorScheme(.dark)
@@ -264,11 +257,58 @@ struct MenuPanel: View {
             tile("Effects", "sparkles", $wordEffects)
             tile("Maps", "map.fill", $showMaps)
                 .onChange(of: showMaps) { model.chooseTheme() }
-            tile("Keep awake", "cup.and.saucer.fill",
-                 Binding(get: { keepAwake }, set: { keepAwake = $0; model.listen() }))
-                .help("Keeps the screen on while music plays")
-            tile("At login", "sunrise.fill", Binding(get: { atLogin }, set: setLogin))
+            displayModeTile
+            rotateTimeTile
         }
+    }
+
+    private var displayModeTile: some View {
+        let onWallpaper = mode == DisplayMode.wallpaper.rawValue
+        return Button {
+            mode = onWallpaper ? DisplayMode.overlay.rawValue : DisplayMode.wallpaper.rawValue
+            SyncLog.write("menu: mode switched to \(mode)")
+        } label: {
+            VStack(spacing: 5) {
+                Image(systemName: onWallpaper ? "photo.on.rectangle.fill" : "macwindow.on.rectangle")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .foregroundStyle(onWallpaper ? Color.black : Color.white)
+                    .background(Circle().fill(Color.white.opacity(onWallpaper ? 0.95 : 0.13)))
+                Text(onWallpaper ? "Wallpaper" : "Overlay")
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(LiftStyle(amount: 1.08))
+        .accessibilityLabel("Display mode")
+        .accessibilityValue(onWallpaper ? "On wallpaper" : "Over desktop")
+        .help("Switch between wallpaper layer and floating desktop overlay")
+    }
+
+    private var rotateTimeTile: some View {
+        let active = theme == AppModel.rotateThemeID
+        let seconds = Self.rotateChoices.contains(rotateSeconds) ? rotateSeconds : AppModel.defaultRotateSeconds
+        return Button {
+            let idx = Self.rotateChoices.firstIndex(of: seconds) ?? 1
+            let next = Self.rotateChoices[(idx + 1) % Self.rotateChoices.count]
+            rotateSeconds = next
+            SyncLog.write("menu: rotateSeconds set to \(Int(next))s")
+        } label: {
+            VStack(spacing: 5) {
+                Text("\(Int(seconds))s")
+                    .font(.system(size: 12, weight: .bold).monospacedDigit())
+                    .frame(width: 36, height: 36)
+                    .foregroundStyle(active ? Color.black : Color.white)
+                    .background(Circle().fill(Color.white.opacity(active ? 0.95 : 0.13)))
+                Text("Rotate")
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(LiftStyle(amount: 1.08))
+        .accessibilityLabel("Rotate interval")
+        .accessibilityValue("\(Int(seconds)) seconds")
+        .help("Cycle style rotation interval (10s, 15s, 30s, 60s)")
     }
 
     private func tile(_ name: String, _ symbol: String, _ on: Binding<Bool>) -> some View {
@@ -322,34 +362,6 @@ struct MenuPanel: View {
         .card()
     }
 
-    // MARK: - Inline settings (lives inside the menu bar popover)
-
-    private var settingsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Display mode").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.75))
-                KopiSegments(options: [
-                    ("On wallpaper", DisplayMode.wallpaper.rawValue),
-                    ("Over desktop", DisplayMode.overlay.rawValue),
-                ], choice: $mode)
-            }
-
-            if theme == AppModel.rotateThemeID {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Rotate every").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.75))
-                    KopiSegments(options: [
-                        ("10s", 10.0), ("15s", 15.0), ("30s", 30.0), ("60s", 60.0),
-                    ], choice: $rotateSeconds)
-                }
-            }
-
-            Toggle("Pause wallpaper in fullscreen apps", isOn: $hideInFullscreen)
-                .toggleStyle(KopiSwitch())
-                .font(.system(size: 12))
-        }
-        .card()
-    }
-
     private func nudge(_ symbol: String, _ name: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol).font(.system(size: 12, weight: .bold))
@@ -362,31 +374,19 @@ struct MenuPanel: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Button { withAnimation(.easeOut(duration: 0.16)) { showSettings.toggle() } } label: {
-                Label(showSettings ? "Hide settings" : "Settings",
-                      systemImage: showSettings ? "chevron.up" : "slider.horizontal.3")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(PanelButton(prominent: showSettings))
             if case .denied = model.phase {
                 Button("Fix permission") { AppDelegate.openAutomationSettings() }.buttonStyle(PanelButton())
             }
-            Button { AppDelegate.quit(model) } label: { Image(systemName: "power") }
-                .buttonStyle(PanelButton())
-                .keyboardShortcut("q")
-                .accessibilityLabel("Quit kopi bar")
-                .help("Quit kopi bar")
+            Button { AppDelegate.quit(model) } label: {
+                Image(systemName: "power")
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(PanelButton())
+            .keyboardShortcut("q")
+            .accessibilityLabel("Quit kopi bar")
+            .help("Quit kopi bar")
         }
-    }
-
-    private func setLogin(_ on: Bool) {
-        do {
-            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-            loginProblem = nil
-        } catch {
-            loginProblem = "macOS refused. Move kopi bar to Applications, then try again."
-        }
-        atLogin = SMAppService.mainApp.status == .enabled
     }
 }
 

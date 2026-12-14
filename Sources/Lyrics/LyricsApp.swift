@@ -218,8 +218,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "listen": true,
         ])
         if CommandLine.arguments.contains("--demo") { model.setDemo(true) }
-        // A fresh launch always shows the lyrics on wallpaper/lockscreen.
+        // A fresh launch always shows the lyrics on wallpaper/lockscreen and pauses in fullscreen.
         UserDefaults.standard.set(false, forKey: "hidden")
+        UserDefaults.standard.set(true, forKey: "hideInFullscreen")
         // Menu-bar-only agent: no Dock icon and no standalone app window.
         NSApp.setActivationPolicy(.accessory)
         surfaces.moved = { [weak self] in self?.placeBrowsing() }
