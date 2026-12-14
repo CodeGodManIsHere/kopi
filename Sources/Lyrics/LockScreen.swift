@@ -216,12 +216,8 @@ struct LockStage: View {
                                        .init(color: .clear, location: 0.84),
                                        .init(color: .black.opacity(0.55), location: 1)],
                                startPoint: .top, endPoint: .bottom)
-                LockClock(size: space.size.height * 0.11)
-                    .position(x: space.size.width / 2, y: space.size.height * 0.13)
-                Text("Press a key to unlock")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.7))
-                    .position(x: space.size.width / 2, y: space.size.height * 0.95)
+                LockClock(size: space.size.height * 0.13)
+                    .position(x: space.size.width / 2, y: space.size.height * 0.135)
             }
             .frame(width: space.size.width, height: space.size.height)
         }
@@ -256,16 +252,19 @@ private struct LockClock: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            VStack(spacing: 0) {
+            VStack(spacing: 2) {
                 Text(context.date.formatted(.dateTime.weekday(.wide).month(.wide).day()))
-                    .font(.system(size: size * 0.24, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .font(.system(size: size * 0.21, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.8))
                 Text(context.date.formatted(.dateTime.hour(.defaultDigits(amPM: .omitted)).minute()))
                     .font(.system(size: size, weight: .bold, design: .rounded))
+                    .tracking(-size * 0.02)
                     .monospacedDigit()
-                    .foregroundStyle(.white)
+                    .foregroundStyle(LinearGradient(
+                        colors: [.white, .white.opacity(0.85)],
+                        startPoint: .top, endPoint: .bottom))
             }
-            .shadow(color: .black.opacity(0.35), radius: 12, y: 3)
+            .shadow(color: .black.opacity(0.28), radius: 10, y: 2)
         }
     }
 }

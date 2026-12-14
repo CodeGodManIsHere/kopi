@@ -79,7 +79,7 @@ final class AppModel: ObservableObject {
     private var idleSince: Date?
 
     func isRotateMode() -> Bool {
-        let saved = UserDefaults.standard.string(forKey: "theme") ?? Self.rotateThemeID
+        let saved = UserDefaults.standard.string(forKey: "theme") ?? ""
         return saved == Self.rotateThemeID
     }
 
@@ -105,7 +105,7 @@ final class AppModel: ObservableObject {
     func start() {
         guard timer == nil else { return }
         if UserDefaults.standard.string(forKey: "theme") == nil {
-            UserDefaults.standard.set(Self.rotateThemeID, forKey: "theme")
+            UserDefaults.standard.set("", forKey: "theme")
         }
         // Start on a real theme immediately while in Rotate mode.
         if isRotateMode() {
@@ -248,7 +248,7 @@ final class AppModel: ObservableObject {
     /// Applies the chosen theme, keeps rotating in Rotate mode, or picks one for this song in Automatic.
     func chooseTheme() {
         chooseIntensity()
-        let saved = UserDefaults.standard.string(forKey: "theme") ?? Self.rotateThemeID
+        let saved = UserDefaults.standard.string(forKey: "theme") ?? ""
         if saved == Self.rotateThemeID {
             // Stay in Rotate mode and keep the current rotated theme (never reset to Automatic or Messages).
             if let idx = Theme.allCases.firstIndex(of: theme) {

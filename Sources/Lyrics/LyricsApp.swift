@@ -202,7 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.current = self
         UserDefaults.standard.register(defaults: [
-            "theme": AppModel.rotateThemeID,
+            "theme": "",
             "rotateSeconds": AppModel.defaultRotateSeconds,
             "defaultOffset": LyricOffset.defaultValue,
             "coverWallpaper": true,

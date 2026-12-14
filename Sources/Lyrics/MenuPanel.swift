@@ -7,7 +7,7 @@ struct MenuPanel: View {
     let delegate: AppDelegate
 
     @AppStorage("hidden") private var hidden = false
-    @AppStorage("theme") private var theme = AppModel.rotateThemeID
+    @AppStorage("theme") private var theme = ""
     @AppStorage("pinned") private var pinned = ""
     @AppStorage("edgeLight") private var edgeLight = true
     @AppStorage("showMaps") private var showMaps = true
@@ -293,17 +293,18 @@ struct MenuPanel: View {
                 Text("\(Int(seconds))s")
                     .font(.system(size: 12, weight: .bold).monospacedDigit())
                     .frame(width: 36, height: 36)
-                    .foregroundStyle(active ? Color.black : Color.white)
-                    .background(Circle().fill(Color.white.opacity(active ? 0.95 : 0.13)))
+                    .foregroundStyle(active ? Color.black : Color.white.opacity(0.45))
+                    .background(Circle().fill(Color.white.opacity(active ? 0.95 : 0.08)))
                 Text("Rotate")
-                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(active ? 0.8 : 0.4))
             }
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(LiftStyle(amount: 1.08))
+        .disabled(!active)
         .accessibilityLabel("Rotate interval")
-        .accessibilityValue("\(Int(seconds)) seconds")
-        .help("Cycle style rotation interval (10s, 15s, 30s, 60s)")
+        .accessibilityValue(active ? "\(Int(seconds)) seconds" : "Inactive")
+        .help(active ? "Cycle style rotation interval (10s, 15s, 30s, 60s)" : "Select Rotate above to change interval")
     }
 
     private func tile(_ name: String, _ symbol: String, _ on: Binding<Bool>) -> some View {
