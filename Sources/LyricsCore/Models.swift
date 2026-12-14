@@ -63,11 +63,15 @@ public struct LyricLine: Equatable, Sendable, Codable {
 public enum LyricSource: String, Equatable, Sendable, Codable {
     case database = "AMLL database"
     case netEase = "NetEase"
+    case karalyr = "Karalyr"
     case lrclib = "LRCLIB"
+    case sonora = "Sonora"
     case netEaseLines = "NetEase lines"
     case tapped = "Your taps"
 
-    public var timesWords: Bool { self != .lrclib && self != .netEaseLines }
+    public var timesWords: Bool {
+        self != .lrclib && self != .netEaseLines && self != .sonora
+    }
 }
 
 /// What is known about how a song sounds. Every field is optional.

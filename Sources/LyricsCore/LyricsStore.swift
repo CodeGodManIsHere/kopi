@@ -7,7 +7,46 @@ public enum LyricsResult: Equatable, Sendable {
     case notFound
 }
 
-/// Finds lyrics, word-timed where possible, and caches the answers on disk.
+/// Thread-safe in-memory cache of the most recent resolved lyrics for instant replay/skip.
+private final class MemoryLyricsCache: @unchecked Sendable {
+    static let shared = MemoryLyricsCache()
+    private let lock = NSLock()
+    private var entries: [String: LyricsResult] = [:]
+    private var order: [String] = []
+    private let limit = 64
+
+    static func key(for track: Track, useTapped: Bool) -> String {
+        "\(track.artist)|\(track.title)|\(Int(exactly: track.duration.rounded()) ?? 0)|\(useTapped)".lowercased()
+    }
+
+    func get(_ key: String) -> LyricsResult? {
+        lock.withLock { entries[key] }
+    }
+
+    func set(_ value: LyricsResult, for key: String) {
+        lock.withLock {
+            entries[key] = value
+            order.removeAll { $0 == key }
+            order.append(key)
+            while order.count > limit {
+                let oldest = order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    func remove(for track: Track) {
+        let k0 = Self.key(for: track, useTapped: false)
+        let k1 = Self.key(for: track, useTapped: true)
+        lock.withLock {
+            entries.removeValue(forKey: k0)
+            entries.removeValue(forKey: k1)
+            order.removeAll { $0 == k0 || $0 == k1 }
+        }
+    }
+}
+
+/// Finds lyrics, word-timed where possible, and caches all answers (including fallbacks and misses).
 public struct LyricsStore: Sendable {
     struct Record: Codable {
         var duration: Double?
@@ -16,23 +55,38 @@ public struct LyricsStore: Sendable {
         var syncedLyrics: String?
     }
 
+    private struct CachedText: Codable {
+        var source: LyricSource
+        var text: String
+    }
+
+    private struct MissRecord: Codable {
+        var timestamp: Double
+    }
+
+    private static let missTTL: TimeInterval = 7 * 86_400
+
     public init() {}
 
-    /// Removes saved lyrics so the next lookup asks the sources.
+    /// Removes saved lyrics so the next lookup asks the sources again.
     public func forget(_ track: Track) {
-        for kind in ["words", "lyrics"] {
+        MemoryLyricsCache.shared.remove(for: track)
+        for kind in ["words", "words-miss", "lyrics", "lyrics-miss", "netease-lines", "sonora-lyrics"] {
             try? FileManager.default.removeItem(at: DiskCache.file(kind, track))
         }
     }
 
-    /// Throws only when no word source has the song and LRCLIB could not be reached.
-    /// `early` receives LRCLIB's line timing if it arrives while the word sources are still being asked,
-    /// so there is something to show. It is never called after this returns.
+    /// Throws only when no source has the song and LRCLIB could not be reached.
+    /// `early` receives LRCLIB's line timing if it arrives while word sources are still being asked.
+    /// `sonoraFallback` optionally reads Sonora's built-in synced lyrics as LRC text.
     public func lyrics(for track: Track, useTapped: Bool = false,
+                       sonoraFallback: (@Sendable () async -> String?)? = nil,
                        early: (@MainActor @Sendable ([LyricLine], LyricSource) -> Void)? = nil) async throws -> LyricsResult {
-        // The user's own timing beats every source.
         if useTapped, let own = TimingStore().lines(for: track) { return .synced(own, .tapped) }
-        // Both are asked at once, so a song without word timing is not waited on twice.
+
+        let memKey = MemoryLyricsCache.key(for: track, useTapped: useTapped)
+        if let hit = MemoryLyricsCache.shared.get(memKey) { return hit }
+
         let wordsAnswered = Flag()
         async let fallback = attempt {
             let answer = try await fromLRCLIB(track)
@@ -43,7 +97,11 @@ public struct LyricsStore: Sendable {
         }
         let words = await WordSources().answer(for: track)
         wordsAnswered.set()
-        if let found = words.timed { return .synced(found.lines, found.source) }
+        if let found = words.timed {
+            let result = LyricsResult.synced(found.lines, found.source)
+            MemoryLyricsCache.shared.set(result, for: memKey)
+            return result
+        }
 
         var lrclib = LyricsResult.notFound
         var failure: Error?
@@ -51,14 +109,50 @@ public struct LyricsStore: Sendable {
         case .success(let answer): lrclib = answer
         case .failure(let error): failure = error
         }
-        if case .synced = lrclib { return lrclib }
-        // NetEase's line timing covers many small releases that LRCLIB lacks.
-        if let text = words.netEaseLines {
-            let lines = LRCParser.parse(Self.withoutCredits(text), trackDuration: track.duration)
-            if lines.contains(where: { !$0.words.isEmpty }) { return .synced(lines, .netEaseLines) }
+        if case .synced = lrclib {
+            MemoryLyricsCache.shared.set(lrclib, for: memKey)
+            return lrclib
         }
+
+        // Sonora's own cached/loaded synced lyrics (zero extra HTTP call).
+        if let sonoraResult = await fromSonora(track, provider: sonoraFallback) {
+            MemoryLyricsCache.shared.set(sonoraResult, for: memKey)
+            return sonoraResult
+        }
+
+        // NetEase's line timing (now cached on disk as well).
+        if let text = words.netEaseLines ?? readCachedLines("netease-lines", track) {
+            let lines = LRCParser.parse(Self.withoutCredits(text), trackDuration: track.duration)
+            if lines.contains(where: { !$0.words.isEmpty }) {
+                DiskCache.write(CachedText(source: .netEaseLines, text: text),
+                                to: DiskCache.file("netease-lines", track))
+                let result = LyricsResult.synced(lines, .netEaseLines)
+                MemoryLyricsCache.shared.set(result, for: memKey)
+                return result
+            }
+        }
+
         if let failure { throw failure }
+        MemoryLyricsCache.shared.set(lrclib, for: memKey)
         return lrclib
+    }
+
+    private func fromSonora(_ track: Track, provider: (@Sendable () async -> String?)?) async -> LyricsResult? {
+        let file = DiskCache.file("sonora-lyrics", track)
+        if let cached: CachedText = DiskCache.read(file) {
+            let lines = LRCParser.parse(cached.text, trackDuration: track.duration)
+            if lines.contains(where: { !$0.words.isEmpty }) { return .synced(lines, .sonora) }
+        }
+        guard let provider, let lrc = await provider(), !lrc.isEmpty else { return nil }
+        let lines = LRCParser.parse(lrc, trackDuration: track.duration)
+        guard lines.contains(where: { !$0.words.isEmpty }) else { return nil }
+        DiskCache.write(CachedText(source: .sonora, text: lrc), to: file)
+        return .synced(lines, .sonora)
+    }
+
+    private func readCachedLines(_ kind: String, _ track: Track) -> String? {
+        let cached: CachedText? = DiskCache.read(DiskCache.file(kind, track))
+        return cached?.text
     }
 
     private func attempt<T: Sendable>(_ work: @Sendable () async throws -> T) async -> Result<T, Error> {
@@ -78,7 +172,16 @@ public struct LyricsStore: Sendable {
         if let record: Record = DiskCache.read(file) {
             return result(from: record, duration: track.duration)
         }
-        guard let record = try await fetch(track) else { return .notFound }
+        let missFile = DiskCache.file("lyrics-miss", track)
+        if let miss: MissRecord = DiskCache.read(missFile),
+           Date().timeIntervalSince1970 - miss.timestamp < Self.missTTL {
+            return .notFound
+        }
+        guard let record = try await fetch(track) else {
+            DiskCache.write(MissRecord(timestamp: Date().timeIntervalSince1970), to: missFile)
+            return .notFound
+        }
+        try? FileManager.default.removeItem(at: missFile)
         DiskCache.write(record, to: file)
         return result(from: record, duration: track.duration)
     }
@@ -86,8 +189,7 @@ public struct LyricsStore: Sendable {
     private func result(from record: Record, duration: Double) -> LyricsResult {
         if let synced = record.syncedLyrics {
             let lines = LRCParser.parse(synced, trackDuration: duration)
-            if !lines.isEmpty { // Word times here are estimates, spread across each line.
-            return .synced(lines, .lrclib) }
+            if !lines.isEmpty { return .synced(lines, .lrclib) }
         }
         if record.instrumental == true { return .instrumental }
         return record.plainLyrics?.isEmpty == false ? .untimed : .notFound
@@ -100,13 +202,7 @@ public struct LyricsStore: Sendable {
         let exact: Record? = try await HTTP.get("https://lrclib.net/api/get", full)
         if let exact, exact.syncedLyrics != nil { return exact }
 
-        // Fall back to search, accepting only versions of about the same length.
-#if KOPI_UNVERIFIED_MAC_FIXES
-        // A failed search keeps the exact match that already arrived.
         let found: [Record] = (try? await HTTP.get("https://lrclib.net/api/search", names)) ?? []
-#else
-        let found: [Record] = try await HTTP.get("https://lrclib.net/api/search", names) ?? []
-#endif
         let distance = { (record: Record) in abs((record.duration ?? 0) - track.duration) }
         let close = found
             .filter { $0.syncedLyrics != nil && distance($0) <= 3 }
@@ -114,7 +210,6 @@ public struct LyricsStore: Sendable {
         return close ?? exact
     }
 }
-
 
 /// Set once, read from another task.
 private final class Flag: @unchecked Sendable {

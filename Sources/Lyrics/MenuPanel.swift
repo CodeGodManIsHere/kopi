@@ -17,6 +17,7 @@ struct MenuPanel: View {
     @AppStorage("coverWallpaper") private var coverWallpaper = true
     @AppStorage("mode") private var mode = DisplayMode.wallpaper.rawValue
     @AppStorage("rotateSeconds") private var rotateSeconds = AppModel.defaultRotateSeconds
+    @State private var dragFraction: Double?
 
     private static let rotateChoices: [Double] = [10, 15, 30, 60]
 
@@ -109,17 +110,44 @@ struct MenuPanel: View {
 
     private func progress(_ track: Track) -> some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { context in
-            let now = max(0, min(track.duration, model.position(at: context.date)))
+            let current = max(0, min(track.duration, model.position(at: context.date)))
+            let fraction = dragFraction ?? (current / max(1, track.duration))
+            let shownTime = max(0, min(track.duration, fraction * track.duration))
+            let scrubbing = dragFraction != nil
             VStack(spacing: 4) {
                 GeometryReader { space in
+                    let width = max(1, space.size.width)
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color.white.opacity(0.18))
-                        Capsule().fill(Color.white).frame(width: space.size.width * now / max(1, track.duration))
+                            .frame(height: scrubbing ? 6 : 4)
+                        Capsule().fill(Color.white)
+                            .frame(width: width * max(0, min(1, fraction)), height: scrubbing ? 6 : 4)
+                        if scrubbing {
+                            Circle().fill(Color.white)
+                                .frame(width: 12, height: 12)
+                                .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
+                                .offset(x: min(width - 12, max(0, width * fraction - 6)))
+                        }
                     }
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                guard !model.isDemo else { return }
+                                dragFraction = min(1, max(0, value.location.x / width))
+                            }
+                            .onEnded { value in
+                                guard !model.isDemo else { return }
+                                let finalFraction = min(1, max(0, value.location.x / width))
+                                dragFraction = nil
+                                model.seek(to: finalFraction * track.duration)
+                            }
+                    )
                 }
-                .frame(height: 4)
+                .frame(height: 14)
                 HStack {
-                    Text(clock(now))
+                    Text(clock(shownTime))
                     Spacer()
                     Text(clock(track.duration))
                 }

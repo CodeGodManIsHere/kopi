@@ -95,6 +95,17 @@ check(SonoraParser.parseUpcoming(sonoraQueue)?.id == "Sonora:q1", "sonora upcomi
 let sonoraQueueAlt = Data(#"{"next":[{"id":"q2","name":"Alt","artist":"Duo","duration_ms":90000}]}"#.utf8)
 check(SonoraParser.parseUpcoming(sonoraQueueAlt)?.duration == 90, "sonora future queue schema parsed")
 
+let sonoraLrcJSON = Data(#"{"state":"ready","synced":true,"lines":[{"start_ms":270,"text":"Hello"},{"start_ms":65500,"text":"World"}]}"#.utf8)
+check(SonoraParser.parseLyricsAsLRC(sonoraLrcJSON) == "[00:00.270]Hello\n[01:05.500]World", "sonora built-in lyrics converted to LRC")
+
+let karalyrSample = Data(#"{"karalyr":{"has_word_timing":true,"payload":{"lines":[{"start_ms":1000,"words":[{"text":"H","start_ms":1000,"end_ms":1100},{"text":"i","start_ms":1100,"end_ms":1200},{"text":" y","start_ms":1250,"end_ms":1350},{"text":"o","start_ms":1350,"end_ms":1450},{"text":"u\n","start_ms":1450,"end_ms":1600}]}]}}}"#.utf8)
+let kp = KaralyrParser.parse(karalyrSample)
+check(kp.count == 1 && kp[0].words.map(\.text) == ["Hi", "you"] && abs(kp[0].words[1].end - 1.6) < 0.001, "karalyr char tokens grouped into words")
+
+let amllLine = Data("{\"metadata\":[[\"artists\",[\"Taylor Swift\",\"Ed Sheeran\"]],[\"musicName\",[\"End Game\"]]],\"rawLyricFile\":\"abc.ttml\"}\n".utf8)
+let amllMap = AMLLIndex.parseIndex(amllLine)
+check(amllMap["endgame"]?.first?.file == "abc.ttml", "amll raw lyrics index parsed")
+
 let yrc = YRCParser.parse("""
 {"t":0,"c":[{"tx":"credit"}]}
 [1000,2000](1000,300,0)pa(1300,300,0)per (1600,400,0)boats (2000,500,0)fall

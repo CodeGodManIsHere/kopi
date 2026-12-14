@@ -427,9 +427,16 @@ final class AppModel: ObservableObject {
     }
 
     func restartSong() {
-        guard let player = followedPlayer, !isDemo else { return }
+        seek(to: 0)
+    }
+
+    func seek(to seconds: Double) {
+        guard let player = followedPlayer, let track, !isDemo else { return }
+        let clamped = min(max(0, seconds), max(0, track.duration))
+        clock.report(position: clamped, at: Date(), playing: isPlaying, reset: true, coarse: false)
+        SyncLog.write(String(format: "seek -> %.1fs (%@)", clamped, player.rawValue))
         Task {
-            await bridge.rewind(player)
+            await bridge.seek(to: clamped, on: player)
             poll()
         }
     }
@@ -566,11 +573,14 @@ final class AppModel: ObservableObject {
                 // Note: if artwork fetch transiently failed during song transition, keep the existing
                 // cover rather than flashing the default wallpaper.
             },
-            Task { [weak self, lyricsStore] in
+            Task { [weak self, bridge, lyricsStore] in
+                let sonoraFallback: (@Sendable () async -> String?)? = player == .sonora
+                    ? { @Sendable in await bridge.sonoraLyrics() } : nil
                 while !Task.isCancelled {
                     do {
                         let result = try await lyricsStore.lyrics(
                             for: newTrack, useTapped: UserDefaults.standard.bool(forKey: "wordTiming"),
+                            sonoraFallback: sonoraFallback,
                             early: { [weak self] lines, from in
                                 guard let self, !Task.isCancelled else { return }
                                 self.source = from

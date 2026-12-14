@@ -45,6 +45,27 @@ public enum SonoraParser {
         return parseTrack(trackDict)
     }
 
+    /// Parses `sonora --json lyrics` output into standard LRC text when synced lines exist.
+    public static func parseLyricsAsLRC(_ data: Data) -> String? {
+        guard let root = jsonObject(data),
+              (root["synced"] as? Bool) == true,
+              let lines = root["lines"] as? [[String: Any]] else { return nil }
+        var out: [String] = []
+        out.reserveCapacity(lines.count)
+        for line in lines {
+            guard let ms = numberValue(line["start_ms"] ?? line["startMs"] ?? line["time_ms"]),
+                  ms >= 0,
+                  let text = (line["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { continue }
+            let totalMs = Int(ms.rounded())
+            let minutes = totalMs / 60_000
+            let seconds = (totalMs % 60_000) / 1000
+            let millis = totalMs % 1000
+            out.append(String(format: "[%02d:%02d.%03d]%@", minutes, seconds, millis, text))
+        }
+        return out.isEmpty ? nil : out.joined(separator: "\n")
+    }
+
     private static func jsonObject(_ data: Data) -> [String: Any]? {
         guard !data.isEmpty,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {

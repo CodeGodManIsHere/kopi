@@ -355,28 +355,49 @@ actor PlayerBridge {
         }
     }
 
-    /// Moves the player back to the start of its song. Only ever called from a button press.
+    /// Moves the player back to the start of its song.
     func rewind(_ player: Player) {
+        seek(to: 0, on: player)
+    }
+
+    /// Seeks the player to `seconds`. Sonora CLI expects `M:SS` / `H:MM:SS` (bare integers mean percent).
+    func seek(to seconds: Double, on player: Player) {
+        let target = max(0, seconds)
         switch player {
         case .sonora:
-            _ = runSonora(["seek", "0"], timeout: 2.0)
+            let whole = Int(target.rounded())
+            let formatted = whole >= 3600
+                ? String(format: "%d:%02d:%02d", whole / 3600, (whole % 3600) / 60, whole % 60)
+                : String(format: "%d:%02d", whole / 60, whole % 60)
+            _ = runSonora(["seek", formatted], timeout: 2.0)
         case .spotify, .music:
             let event = NSAppleEventDescriptor(
                 eventClass: code("core"), eventID: code("setd"),
                 targetDescriptor: NSAppleEventDescriptor(bundleIdentifier: player.bundleID),
                 returnID: -1, transactionID: 0)
             event.setParam(specifier("pPos"), forKeyword: code("----"))
-            event.setParam(NSAppleEventDescriptor(double: 0), forKeyword: code("data"))
+            event.setParam(NSAppleEventDescriptor(double: target), forKeyword: code("data"))
             _ = try? event.sendEvent(options: [.waitForReply], timeout: 2)
         case .swinsian:
-            _ = try? runAppleScript(#"tell application id "com.swinsian.Swinsian" to set player position to 0"#)
+            _ = try? runAppleScript(String(format: #"tell application id "com.swinsian.Swinsian" to set player position to %.2f"#, target))
         case .vox:
-            _ = try? runAppleScript(#"tell application id "com.coppertino.Vox" to set current time to 0"#)
+            _ = try? runAppleScript(String(format: #"tell application id "com.coppertino.Vox" to set current time to %.2f"#, target))
         case .cog:
-            _ = try? runAppleScript(#"tell application id "org.losnoco.Cog" to seek 0"#)
+            _ = try? runAppleScript(String(format: #"tell application id "org.losnoco.Cog" to seek %.2f"#, target))
         case .vlc:
-            _ = try? runAppleScript(#"tell application id "org.videolan.vlc" to set current time to 0"#)
+            _ = try? runAppleScript(String(format: #"tell application id "org.videolan.vlc" to set current time to %.2f"#, target))
         }
+    }
+
+    /// Reads synced lyrics straight from Sonora's built-in CLI when playing via Sonora.
+    func sonoraLyrics() -> String? {
+        guard Player.sonora.isRunning else { return nil }
+        for args in [["--json", "lyrics"], ["lyrics", "--json"]] {
+            guard let result = runSonora(args, timeout: 1.5),
+                  let lrc = SonoraParser.parseLyricsAsLRC(result.data) else { continue }
+            return lrc
+        }
+        return nil
     }
 
     /// The current song's cover from Music, which hands over the picture itself.
