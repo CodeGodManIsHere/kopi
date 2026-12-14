@@ -18,18 +18,12 @@ struct MenuPanel: View {
     @AppStorage("keepAwake") private var keepAwake = false
     @AppStorage("coverWallpaper") private var coverWallpaper = true
     @AppStorage("mode") private var mode = DisplayMode.wallpaper.rawValue
-    @AppStorage("screen") private var screen = ""
-    @AppStorage("layout") private var layout = OverlaySide.playful.rawValue
-    @AppStorage("textSize") private var textSize = BubbleSize.medium.rawValue
     @AppStorage("hideInFullscreen") private var hideInFullscreen = true
     @AppStorage("rotateSeconds") private var rotateSeconds = AppModel.defaultRotateSeconds
-    @AppStorage("listen") private var listen = true
-    @AppStorage("savePower") private var savePower = false
 
     @State private var atLogin = SMAppService.mainApp.status == .enabled
     @State private var loginProblem: String?
     @State private var showSettings = false
-    @State private var lockDisplaysTick = 0
 
     var body: some View {
         ScrollView {
@@ -53,9 +47,6 @@ struct MenuPanel: View {
         .onChange(of: theme) { model.chooseTheme() }
         .onChange(of: edgeLight) { delegate.surfaces.refresh() }
         .onChange(of: mode) { delegate.surfaces.refresh() }
-        .onChange(of: screen) { delegate.surfaces.refresh() }
-        .onChange(of: layout) { delegate.surfaces.refresh() }
-        .onChange(of: listen) { model.listen() }
     }
 
     /// The cover, blurred and darkened, so the panel takes on the color of the song.
@@ -355,52 +346,6 @@ struct MenuPanel: View {
             Toggle("Pause wallpaper in fullscreen apps", isOn: $hideInFullscreen)
                 .toggleStyle(KopiSwitch())
                 .font(.system(size: 12))
-
-            Toggle("Listen for beats", isOn: $listen)
-                .toggleStyle(KopiSwitch())
-                .font(.system(size: 12))
-
-            Toggle("Save power (20 fps)", isOn: $savePower)
-                .toggleStyle(KopiSwitch())
-                .font(.system(size: 12))
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Lyric size").font(.system(size: 12))
-                    Spacer()
-                    Text("\(Int(textSize)) pt").font(.system(size: 11).monospacedDigit()).foregroundStyle(.white.opacity(0.65))
-                }
-                KopiSlider(title: "Lyric size", value: $textSize, range: 14...48)
-            }
-
-            if NSScreen.screens.count > 1 {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Display").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.75))
-                    KopiMenu(title: "Display",
-                             options: [("Main display", "")] + NSScreen.screens.map { ($0.localizedName, $0.localizedName) },
-                             choice: $screen)
-                    if lockScreen {
-                        ForEach(NSScreen.screens.map(\.localizedName), id: \.self) { display in
-                            Toggle("Lock screen on \(display)", isOn: Binding(
-                                get: { _ = lockDisplaysTick; return LockScreen.shows(on: display) },
-                                set: { LockScreen.set($0, display: display); lockDisplaysTick += 1 }))
-                                .toggleStyle(KopiSwitch())
-                                .font(.system(size: 12))
-                        }
-                    }
-                }
-            }
-
-            HStack(spacing: 8) {
-                if model.track != nil, !model.isDemo {
-                    Button("Look again") { model.lookAgain() }
-                        .buttonStyle(PanelButton())
-                }
-                Spacer(minLength: 0)
-                let running = Player.allCases.filter(\.isRunning).map(\.rawValue)
-                Text(running.isEmpty ? "No player open" : running.joined(separator: ", "))
-                    .font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
-            }
         }
         .card()
     }
